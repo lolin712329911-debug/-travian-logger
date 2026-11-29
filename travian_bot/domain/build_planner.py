@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/domain/build_planner.py（dm-01）
-版本：v0.2（功能1：plan_with_order／_order_core 加 parallel_cells（A：同 gid 最高級那格在施工時改升下一格）、新增 look_ahead（B：主目標等佇列時往後找現在就付得起的步驟））｜v0.1.2（GA-fix5：build_order 的建築步驟（非資源田）改成「同 gid 的每一格都要到目標等級」，依序升：先升等級最高的那格，到目標後再升下一格；只有一格時與舊行為相同）｜v0.1.1（GA-fix1／D-39：plan() 成本讀不到不回 done；storage_fix 訊息「穀倉」）｜v0.1（A3a）
+版本：v0.4（12.6：next_target 新增關鍵字參數 parallel_cells／rebuild_fixed／wall_gid，預設 False，行為不變；guard 傳 True 讓守衛看到的目標與 build 空位出現時挑的一致）｜v0.3（13.4：固定號位——集結點 gid 16 → 39 號位、城牆 → 40 號位，resolve 新蓋改用固定號位；_order_core／plan_with_order／look_ahead 新增 rebuild_fixed（強制前置步驟：39／40 是空地就先重建）、wall_gid、notes）｜v0.2（功能1：plan_with_order／_order_core 加 parallel_cells（A：同 gid 最高級那格在施工時改升下一格）、新增 look_ahead（B：主目標等佇列時往後找現在就付得起的步驟））｜v0.1.2（GA-fix5：build_order 的建築步驟（非資源田）改成「同 gid 的每一格都要到目標等級」，依序升：先升等級最高的那格，到目標後再升下一格；只有一格時與舊行為相同）｜v0.1.1（GA-fix1／D-39：plan() 成本讀不到不回 done；storage_fix 訊息「穀倉」）｜v0.1（A3a）
 用途：建城決策（純函式，不碰網路、不讀 Sheet、不用全域變數）。回傳 BuildDecision（cm-02）。
       plan()                  舊流程（沒有 build_order）：資源田＋（呼叫端給的）倉庫／糧倉的 ROI 規則
       plan_with_order()       依 build_order 嚴格照順序建城（自動補前置條件、倉容不足自動先升倉庫／糧倉）
@@ -34,7 +34,7 @@ travian_bot/domain/build_planner.py（dm-01）
 from dataclasses import dataclass
 from typing import Any, List, Optional, Sequence, Tuple
 
-from ..common.constants import BUILDING_GIDS, FREE_SLOT_RANGE, gid_name
+from ..common.constants import (BUILDING_GIDS, FREE_SLOT_RANGE, RALLY_GID, WALL_GIDS, fixed_slot, gid_name)
 from ..common.decisions import BuildDecision, BuildFacts, BuildTarget, FactsNeed, FillCandidate
 from ..common.game_rules import RESOURCE_FIELD_PRODUCTION_1X, resource_field_cap
 from ..common.models import BuildSettings
@@ -169,8 +169,12 @@ def plan(dorf1: Dorf1, settings: BuildSettings, is_capital: bool, *, extra: Sequ
 
 # ---------------------------------------------------------------- plan_with_order
 def _order_core(order, dorf1: Dorf1, facts: BuildFacts, settings: BuildSettings, is_capital: bool,
-                touched, queue: List[int], start: int, trace, parallel_cells: bool = False):
+                touched, queue: List[int], start: int, trace, parallel_cells: bool = False,
+                rebuild_fixed: bool = False, wall_gid: Optional[int] = None, notes: Optional[list] = None):
     """舊 plan_with_order 的本體；回傳舊式 tuple；缺資料丟 _Need。
+    rebuild_fixed（v0.3）：True＝進入 build_order 之前（start＝0 時），先檢查 39（集結點）、40（城牆）號位，
+    是空地且本輪沒送出就先重建；結果是 blocked／no_slot／wait_queue 時略過這一步（原因寫進 notes），不卡死後面的計畫。
+    城牆 gid＝wall_gid 參數，沒給就取 build_order 裡第一個城牆 gid，都沒有就不重建城牆。預設 False（行為與 v0.2 相同）。
     parallel_cells（v0.2）：True＝建築步驟（同 gid 多格）最高級那格在施工時，改升同 gid 下一格（還沒到目標的）；
     False（預設）＝維持 GA-fix5 行為：那格在施工就等佇列。只有 build stage 與 item_transfer 的預判傳 True，
     fill_in_candidates／next_target（guard）維持 False。"""
@@ -189,16 +193,20 @@ def _order_core(order, dorf1: Dorf1, facts: BuildFacts, settings: BuildSettings,
             raise _Need(FactsNeed("dorf2"))
         return d2.slots
 
-    def options():
-        if "opts" not in cache:
-            lo, hi = FREE_SLOT_RANGE
-            empty = sorted(s.aid for s in slots() if s.gid is None and lo <= s.aid <= hi and s.aid not in touched)
-            aid = empty[0] if empty else None
+    def options(fixed=None):
+        # fixed（v0.3）：集結點／城牆的固定號位（39／40）；只看這一格，不在 FREE_SLOT_RANGE 裡找
+        key = ("opts", fixed)
+        if key not in cache:
+            if fixed is not None:
+                aid = fixed if any(s.aid == fixed and s.gid is None and s.aid not in touched for s in slots()) else None
+            else:
+                lo, hi = FREE_SLOT_RANGE
+                empty = sorted(s.aid for s in slots() if s.gid is None and lo <= s.aid <= hi and s.aid not in touched)
+                aid = empty[0] if empty else None
             if aid is not None and aid not in facts.options:
                 raise _Need(FactsNeed("build_options", aid))
-            cache["empty"] = aid
-            cache["opts"] = facts.options[aid] if aid is not None else ()
-        return cache["opts"], cache["empty"]
+            cache[key] = (facts.options[aid] if aid is not None else (), aid)
+        return cache[key]
 
     fixing = set()
 
@@ -282,9 +290,10 @@ def _order_core(order, dorf1: Dorf1, facts: BuildFacts, settings: BuildSettings,
                 return q_wait() if queue else (
                     "blocked", f"{BUILDING_GIDS.get(gid, gid_name(gid))} (aid={best.aid}) 讀不到升級成本（已達最高等級？）")
             return decide(UpgradeCandidate(best.aid, gid, best.level, uc.cost, uc.build_time_s, False))
-        if any(s.aid in touched and s.gid is None for s in slots()):
+        fixed = fixed_slot(gid)
+        if any(s.aid in touched and s.gid is None and (fixed is None or s.aid == fixed) for s in slots()):
             return q_wait()
-        opts, empty = options()
+        opts, empty = options(fixed)
         if empty is None:
             return ("no_slot", gid)
         entry = next((o for o in opts if o.gid == gid), None)
@@ -313,6 +322,23 @@ def _order_core(order, dorf1: Dorf1, facts: BuildFacts, settings: BuildSettings,
             return ("blocked", f"{name} 沒有綠色按鈕、也沒有未達成的條件（原因不明）")
         return r
 
+    if rebuild_fixed and start == 0:
+        w = wall_gid if wall_gid is not None else next((k for k, _ in order if k in WALL_GIDS), None)
+        for gid in (RALLY_GID, w):
+            aid = fixed_slot(gid) if gid is not None else None
+            if aid is None or not any(s.aid == aid and s.gid is None and s.aid not in touched for s in slots()):
+                continue                                  # 號位已有建築（含施工中）、本輪已送出、或 dorf2 沒有這一格
+            r = resolve(gid, 1, need_all=True)
+            if r is None:
+                continue
+            if r[0] in ("blocked", "no_slot", "wait_queue"):
+                if notes is not None:
+                    notes.append(f"重建 {gid_name(gid)}（{aid} 號位）略過：{r[1] if r[0] == 'blocked' else r[0]}")
+                continue
+            if trace is not None:
+                trace.append(-1)                          # 強制步驟不在 build_order 內；呼叫端的 trace[-1]+1＝0
+            return r
+
     for idx, (key, level) in enumerate(order):
         if idx < start:
             continue
@@ -334,14 +360,16 @@ def _need_decision(n: FactsNeed) -> BuildDecision:
 
 def plan_with_order(order: Sequence[Tuple[Any, int]], dorf1: Dorf1, facts: BuildFacts, settings: BuildSettings,
                     is_capital: bool, *, touched=(), queue_secs: Optional[Sequence[int]] = None,
-                    start: int = 0, parallel_cells: bool = False) -> BuildDecision:
+                    start: int = 0, parallel_cells: bool = False, rebuild_fixed: bool = False,
+                    wall_gid: Optional[int] = None, notes: Optional[list] = None) -> BuildDecision:
     """依 build_order（[('res', 2), (15, 3), …]，已通過 plan_validate）決定下一步。
     缺頁面資料回 kind='need_facts'（need 說明要哪一頁）；其餘規則與舊 plan_with_order 相同。
     start：從 order[start:] 開始找第一個還沒達成的目標（前面當作已達成）。
-    parallel_cells：見 _order_core（v0.2）。"""
+    parallel_cells：見 _order_core（v0.2）。
+    rebuild_fixed／wall_gid／notes：見 _order_core（v0.3）；notes 是呼叫端給的 list，被略過的強制步驟原因會 append 進去。"""
     try:
         r = _order_core(order, dorf1, facts, settings, is_capital, set(touched), _queue_of(dorf1, queue_secs),
-                        start, None, parallel_cells)
+                        start, None, parallel_cells, rebuild_fixed, wall_gid, notes)
     except _Need as n:
         return _need_decision(n.need)
     return _to_decision(r)
@@ -376,16 +404,19 @@ def fill_in_candidates(order: Sequence[Tuple[Any, int]], dorf1: Dorf1, facts: Bu
 
 
 def next_target(order: Sequence[Tuple[Any, int]], dorf1: Dorf1, facts: BuildFacts, settings: BuildSettings,
-                is_capital: bool, *, touched=()) -> BuildDecision:
+                is_capital: bool, *, touched=(), parallel_cells: bool = False, rebuild_fixed: bool = False,
+                wall_gid: Optional[int] = None) -> BuildDecision:
     """佇列忙時：假設佇列已空，回傳「下一個目標」的決策（kind 為 wait_resources／build 時 target 有值；
     其他 kind 表示算不出缺口）。舊 runner._next_target 回傳 action tuple；卡片原寫回傳 BuildTarget／None，
     改回傳 BuildDecision 是因為 need_facts 要能傳回呼叫端。"""
-    return plan_with_order(order, dorf1, facts, settings, is_capital, touched=touched, queue_secs=())
+    return plan_with_order(order, dorf1, facts, settings, is_capital, touched=touched, queue_secs=(),
+                           parallel_cells=parallel_cells, rebuild_fixed=rebuild_fixed, wall_gid=wall_gid)
 
 
 def look_ahead(order: Sequence[Tuple[Any, int]], dorf1: Dorf1, facts: BuildFacts, settings: BuildSettings,
                is_capital: bool, *, touched=(), queue_secs: Optional[Sequence[int]] = None,
-               max_scan: int = 4, parallel_cells: bool = False) -> BuildDecision:
+               max_scan: int = 4, parallel_cells: bool = False, rebuild_fixed: bool = False,
+               wall_gid: Optional[int] = None) -> BuildDecision:
     """（v0.2，B）主目標（第一個還沒達成的步驟）在等佇列（例如它的那格正在施工）、而佇列還有空位時，
     依 build_order 順序往後最多看 max_scan 個未達成的步驟，回傳第一個「現在就付得起」的步驟。
     回傳 kind＝'build'（target 有值）才是找到；kind＝'need_facts' 表示缺頁面資料（stage 補完再呼叫）；
@@ -396,7 +427,8 @@ def look_ahead(order: Sequence[Tuple[Any, int]], dorf1: Dorf1, facts: BuildFacts
         return BuildDecision("wait_queue", None, "施工佇列已滿，不往後看")
     try:
         trace: List[int] = []
-        main = _order_core(order, dorf1, facts, settings, is_capital, touched, queue, 0, trace, parallel_cells)
+        main = _order_core(order, dorf1, facts, settings, is_capital, touched, queue, 0, trace, parallel_cells,
+                           rebuild_fixed, wall_gid)
         if main[0] != "wait_queue" or not trace:
             return _to_decision(main)
         j, scanned = trace[-1] + 1, 0

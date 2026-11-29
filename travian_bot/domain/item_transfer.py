@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/domain/item_transfer.py（dm-05）
-版本：v0.1（A3b）
+版本：v0.2（12.4：decide_item_transfer 新增 ready_in_s／deadline_s，目標約在下一個能開工的輪之前會自己湊齊就回 ready_soon，不轉）｜v0.1（A3b）
 用途：decide_item_transfer(need, state, queue_busy, attack_eta_s, settings) → ItemTransferDecision。
       英雄道具庫 → 村莊的資源轉移：轉哪幾種、各轉多少（只轉缺口）。純函式。
 依賴：cm-02（ItemTransferDecision、TransferLine）、cm-09（TransferState）。
@@ -45,12 +45,19 @@ def decide_item_transfer(
     queue_busy: bool,
     attack_eta_s: Optional[int],
     settings: TransferSettings = TransferSettings(),
+    ready_in_s: Optional[int] = None,
+    deadline_s: Optional[int] = None,
 ) -> ItemTransferDecision:
+    """ready_in_s／deadline_s（v0.2）：目標還要等幾秒湊齊／下一個能開工的輪是幾秒後（stage 用 _util.deadline_s 算）。
+    兩者都給且 ready_in_s ≤ deadline_s → ready_soon（不轉）；任一為 None＝不做這項判斷（舊呼叫端行為不變）。
+    ready_soon 排在 no_data 之前，讓 stage 可以用 state＝None 先問一次而不必讀道具庫。"""
     if settings.only_on_incoming:
         if attack_eta_s is None or attack_eta_s > settings.eta_min * 60:
             return _no("not_needed", "無來襲或最快 ETA 超過門檻")
     if queue_busy:
         return _no("queue_busy", "施工佇列已占用，不轉（轉進來會留在村莊被搶）")
+    if ready_in_s is not None and deadline_s is not None and ready_in_s <= deadline_s:
+        return _no("ready_soon", f"約 {ready_in_s} 秒後自己湊齊，趕得上下一個能開工的輪（{deadline_s} 秒內），不轉")
     if not need or state is None or len(need) != 4:
         return _no("no_data", "讀不到目標成本或村莊／道具庫狀態")
     gaps = tuple(max(0, need[i] - state.stock[i]) for i in range(4))
