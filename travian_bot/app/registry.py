@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/registry.py（ap-04）
-版本：v0.3（A6a2b：登記 oasis／hide）｜v0.2（A6a2：登記 build／item_transfer／fill_in／focus／guard／hero）｜v0.1（A6a1）
+版本：v0.4（12.4：只改註解——focus 的 order 由 40 改 15，在 item_transfer 20 之前）｜v0.3（A6a2b：登記 oasis／hide）｜v0.2（A6a2：登記 build／item_transfer／fill_in／focus／guard／hero）｜v0.1（A6a1）
 用途：stage 登記表。新增功能＝新增 stage 檔＋在 STAGES 登記一行，不改 orchestrator 迴圈。
       A6a1 為空表；A6a2 登記六個 stage（build、item_transfer、fill_in、focus、guard、hero）；A6a2b 再登記 oasis、hide。不用動態 import（check_arch 看不到）。
 依賴：ap-03（Stage、SCOPES、STAGE_MODE_KEYS）。
@@ -26,8 +26,9 @@ from .stages import oasis as _oasis
 
 __all__ = ["STAGES", "validate_stages", "village_stages", "account_stages"]
 
-# order：oasis 5 → hide 10（躲兵在建城前，舊 hide_observe 每輪建城前跑；oasis 先把綠洲清單放進 HideContext）→ item_transfer 20 → fill_in 25 → build 30
-#        → focus 40 → guard 50；hero 60（帳號級）
+# order：oasis 5 → hide 10（躲兵在建城前，舊 hide_observe 每輪建城前跑；oasis 先把綠洲清單放進 HideContext）
+#        → focus 15（v0.4：先依截止時間切加成，再由 item_transfer 補缺口）→ item_transfer 20 → fill_in 25 → build 30
+#        → guard 50；hero 60（帳號級）
 STAGES: Tuple[Stage, ...] = (_oasis.STAGE, _hide.STAGE, _item_transfer.STAGE, _fill_in.STAGE, _build.STAGE, _focus.STAGE,
                              _guard.STAGE, _hero.STAGE)
 
