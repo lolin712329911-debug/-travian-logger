@@ -2,14 +2,14 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/stages/item_transfer.py（ap-11）
-版本：v0.4（把「已有目標之後的轉移」拆成 transfer_for_target，build stage 建完一棟後可再轉一次；行為不變）｜v0.3（功能2：有 build_order 也預判目標（照 fill_in.py 的驗證＋plan_with_order 流程）；不管來襲，付不起且道具庫夠就轉；轉成功後一併清掉 build.php?id= 的頁面快取；預判失敗寫一列原因）｜v0.2（建城前自己預判目標，不再依賴 snapshot.next_target）｜v0.1.2（A6a2＋診斷輸出（print，不依賴 logging 設定）；只加 log 與 Actions detail 的道具庫存量，判斷邏輯不變）
+版本：v0.7（12.4：ready_soon——目標約在下一個能開工的輪之前會自己湊齊就不轉（先以 state＝None 問，不讀道具庫、不寫列）；目標預判搬到 _target.py 與 focus 共用）｜v0.6（12.4／12.7：precondition 拿掉 hero_here——冒險中也能轉，使用者確認；item_transfer_exec 只帶 villageId，不檢查英雄位置）｜v0.5（預判與 build v0.4 一致：plan_with_order 傳 rebuild_fixed＝True，39（集結點）、40（城牆）是空地就先預判重建；沒有 build_order 也先看集結點）｜v0.4（把「已有目標之後的轉移」拆成 transfer_for_target，build stage 建完一棟後可再轉一次；行為不變）｜v0.3（功能2：有 build_order 也預判目標（照 fill_in.py 的驗證＋plan_with_order 流程）；不管來襲，付不起且道具庫夠就轉；轉成功後一併清掉 build.php?id= 的頁面快取；預判失敗寫一列原因）｜v0.2（建城前自己預判目標，不再依賴 snapshot.next_target）｜v0.1.2（A6a2＋診斷輸出（print，不依賴 logging 設定）；只加 log 與 Actions detail 的道具庫存量，判斷邏輯不變）
 用途：英雄道具庫 → 村莊轉資源 stage：next_target 付不起時，domain.item_transfer 決定轉哪些，
       actions.item_transfer_exec 送出並驗證，寫一列 Actions（動作「轉移」）。僅英雄所在村。
 依賴：ap-03、ap-06、dm-05、ac-03、if-07、cm-02。
 部署狀態：未部署（GA 前不 live）。未實測。
 
 來源：runner.py `_try_transfer`（✓）。與舊版的差異
-  1. 觸發條件：佇列還有空位、英雄在本村；目標（need＝升級成本總量）建城前自己預判（_resolve_target，同舊流程 plan）。
+  1. 觸發條件：佇列還有空位（v0.6 起不要求英雄在本村）；目標（need＝升級成本總量）建城前自己預判（_resolve_target，同舊流程 plan）。
   2. attack_eta_s：快照沒有，來襲數 > 0 才抓 dorf1（rc.get_page，本輪已抓過不重抓）取 Dorf1.attack_eta_s；
      沒有來襲＝None（舊 `st.attack_eta_s if st.attacks else None`）。
   3. queue_busy＝佇列已滿（舊版固定 False，因為只在 wait_res 才呼叫；這裡寫成實際判斷，precondition 下一定是 False）。
@@ -29,6 +29,8 @@ v0.3（功能2）變更
  10. build_order 取自 vc.build_settings.build_order（與 plan_repo 同為 Config 的 build_order 鍵），省掉每輪一次 Sheet 讀取。
  11. 轉成功後除了 dorf1，也清掉 rc.pages 內 build.php?id= 開頭的頁面（空地建造清單、建築頁）：否則新蓋建築時，規劃器讀到的
      是轉資源前的舊頁面（沒有綠色按鈕），會誤判成 blocked。
+ 13. （v0.5）預判含重建集結點／城牆：與 build stage 一致，rebuild_fixed＝True。重建的目標在等資源，一樣會轉；沒有 build_order 時
+     只預判集結點（城牆 gid 要看 build_order）。預判本身出錯（缺資料補抓失敗等）走既有的「預判失敗」列。
  12. 不成功要寫原因：決策不轉（缺口太大、道具庫不足、超過倉容…）、轉移失敗、預判本身失敗，都寫一列 Actions「轉移」並帶原因；
      「目標已付得起」「不是等資源」這類不需要轉的情況不寫（否則每輪一列）。
 """
@@ -36,24 +38,21 @@ import dataclasses
 import logging
 
 from ...actions.item_transfer_exec import execute_item_transfer, read_transfer_state
-from ...common import serialize
 from ...common.models import StageResult, VillageContext, VillageSnapshot
 from ...common.modes import Mode
 from ...common.schema import ParseError
-from ...domain.build_planner import plan, plan_with_order
 from ...domain.item_transfer import TransferSettings, decide_item_transfer
-from ...domain.plan_validate import parse_build_order, usable_order, validate_order, validation_need
 from ...infra.gateway import GatewayError
 from ...parsers.village import parse_dorf1
 from ..formatting import flv, fname
 from ..run_context import RunContext
 from ..stage_base import Stage
 from . import _util as U
+from ._target import ERR_PREFIX as _ERR_PREFIX, resolve_target as _resolve_target
 
 __all__ = ["STAGE", "precondition", "run", "transfer_for_target"]
 
 _log = logging.getLogger("item_transfer")
-_ERR_PREFIX = "預判失敗"          # _resolve_target 的說明以此開頭＝預判本身出錯，run() 會寫一列原因
 
 
 class log:  # noqa: N801  診斷用：同時走 logging 與 print（GitHub log 一定看得到）
@@ -75,54 +74,7 @@ def precondition(rc: RunContext, vc, snap) -> bool:
     if snap.queue_slots_used >= vc.build_settings.queue_slots:
         log.info("item_transfer 略過：佇列已滿（%s/%s）", snap.queue_slots_used, vc.build_settings.queue_slots)
         return False
-    here = U.hero_here(rc, vc)
-    if not here:
-        log.info("item_transfer 略過：hero_here=False（英雄不在本村或讀不到）")
-    return here
-
-
-def _wait_target(d, src: str):
-    """建城決策 → (等資源的 BuildTarget｜None, 說明)。只有「等資源且還要等」才需要轉。"""
-    if d.kind != "wait_resources" or d.target is None:
-        return None, f"建城決策是 {d.kind}（不是等資源），不需轉"
-    if (d.wait_s or 0) <= 0:
-        return None, "目標已付得起，不需轉"
-    return dataclasses.replace(d.target, ready_in_s=d.wait_s), src
-
-
-def _legacy_target(rc: RunContext, vc: VillageContext, d1, src: str):
-    """沒有 build_order（或計畫已達成）時，與 build stage 舊流程用同一個 plan() 預判；不寫任何東西。
-    target_building_level>0（含倉庫／糧倉候選）建城前還不能預判，略過。"""
-    if int(rc.cfg.get("target_building_level", 0)) > 0:
-        return None, "target_building_level>0（含倉庫／糧倉候選）：建城前還不能預判目標，略過"
-    d = plan(d1, vc.build_settings, vc.is_capital, extra=[], touched=set(), queue_secs=None)
-    return _wait_target(d, src)
-
-
-def _resolve_target(rc: RunContext, vc: VillageContext, snap: VillageSnapshot):
-    """→ (BuildTarget｜None, 說明)。與 build stage 用同一套規則預判「這輪要蓋什麼、付不付得起」，不寫任何東西。
-    有 build_order：驗證（非 proceed 略過）→ plan_with_order；沒有：舊流程 plan。預判出錯回 (None, "預判失敗…")。"""
-    if snap.next_target is not None:                     # 前面有 stage 已補上就直接用
-        return snap.next_target, "snapshot.next_target"
-    bs = vc.build_settings
-    d1 = parse_dorf1(rc.get_page("dorf1.php", raw_if=rc.dorf1_raw_if))
-    if not bs.build_order:
-        return _legacy_target(rc, vc, d1, "預判（舊流程 plan）")
-    try:
-        steps = parse_build_order(bs.build_order)
-        _, facts = U.run_with_facts(rc, lambda f: (None, validation_need(steps, d1, f, vc.is_capital)))
-        verdict = validate_order(steps, d1, facts, vc.is_capital, vc.did, serialize.to_utc_str(rc.io.now()))
-        if verdict.verdict != "proceed":
-            return None, "build_order 被拒（hold），不預判（build stage 會寫計畫被拒）"
-        order = usable_order(steps, vc.is_capital)
-        d, _ = U.run_with_facts(rc, U.decision_step(
-            lambda f: plan_with_order(order, d1, f, bs, vc.is_capital, touched=(), queue_secs=None,
-                                      parallel_cells=True)))
-        if d.kind == "done":                             # 計畫已達成 → build 會走成長清單第 1 層
-            return _legacy_target(rc, vc, d1, "預判（計畫已達成，成長清單第 1 層）")
-    except (GatewayError, ParseError, RuntimeError) as e:
-        return None, f"{_ERR_PREFIX}（{type(e).__name__}：{e}），略過；build stage 會自己處理"
-    return _wait_target(d, "預判（build_order）")
+    return True       # v0.6：不再要求英雄在本村；首次英雄不在村的輪，看 Actions「轉移」列的「前後對照」確認（12.7）
 
 
 def run(rc: RunContext, vc: VillageContext, snap: VillageSnapshot, mode: Mode) -> StageResult:
@@ -155,6 +107,13 @@ def transfer_for_target(rc: RunContext, vc: VillageContext, snap: VillageSnapsho
     if queue_busy:
         return StageResult(status="skipped", note="施工佇列已滿，不轉")
 
+    # v0.7：先以 state＝None 問一次 ready_soon——目標約在下一個能開工的輪之前會自己湊齊就不轉（省一個請求，也不寫列，避免每輪一列）
+    deadline = U.deadline_s(U.slot_free_s(snap, vc.build_settings.queue_slots))
+    pre = decide_item_transfer(need, None, queue_busy, eta, settings, ready_in_s=t.ready_in_s, deadline_s=deadline)
+    if pre.kind == "ready_soon":
+        log.info("item_transfer 略過：%s", pre.reason)
+        return StageResult(status="skipped", note=pre.reason)
+
     head = f"{fname(t)} {flv(t.to_level - 1, t.gid)}"
     try:
         state = read_transfer_state(gw)
@@ -163,11 +122,11 @@ def transfer_for_target(rc: RunContext, vc: VillageContext, snap: VillageSnapsho
         row = U.make_row(rc, vc.did, U.ACTION_ITEM_TRANSFER, mode, "failed", f"{head}｜讀取狀態失敗｜{e!r}", t)
         return StageResult(status="failed", actions=[row], note=f"讀取轉移狀態失敗：{type(e).__name__}")
 
-    dec = decide_item_transfer(need, state, queue_busy, eta, settings)
+    dec = decide_item_transfer(need, state, queue_busy, eta, settings, ready_in_s=t.ready_in_s, deadline_s=deadline)
     gaps = [max(0, need[i] - state.stock[i]) for i in range(4)]
     inv = [(getattr(it, "amount", None) if it is not None else None) for it in state.inventory]
     log.info("item_transfer 決策：kind=%s｜缺口=%s｜道具庫=%s｜村莊現量=%s", dec.kind, gaps, inv, list(state.stock))
-    desc = f"{head}｜{dec.kind}：{dec.reason}｜缺口={gaps}｜道具庫={inv}｜來襲ETA={eta}"
+    desc = f"{head}｜{dec.kind}：{dec.reason}｜缺口={gaps}｜道具庫={inv}｜來襲ETA={eta}｜還要等={t.ready_in_s}s｜截止={deadline}s"
     if not dec.act:
         return StageResult(status="ok", actions=[U.make_row(rc, vc.did, U.ACTION_ITEM_TRANSFER, mode, "skipped", desc, t)])
 

@@ -2,11 +2,12 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/stages/_util.py（A6a2 共用小工具；卡片沒列，交接區塊要補記）
-版本：v0.1.2（GA-fix8：build_options 改用 observe.fetch_build_options，抓空地的三個分頁；原本只抓預設分頁，研究院等軍事／資源建築不在清單裡）｜v0.1.1（A6a2b：加 ACTION_HIDE／ACTION_OASIS、set_hide_context／hide_context_of）｜v0.1（A6a2）
+版本：v0.1.3（12.4：新增 ROUND_S／slot_free_s／deadline_s；build_options 讀頁失敗時 rc.warn 一行原因）｜v0.1.2（GA-fix8：build_options 改用 observe.fetch_build_options，抓空地的三個分頁；原本只抓預設分頁，研究院等軍事／資源建築不在清單裡）｜v0.1.1（A6a2b：加 ACTION_HIDE／ACTION_OASIS、set_hide_context／hide_context_of）｜v0.1（A6a2）
 用途：A6a2 各 stage 共用的幾個函式：英雄所在村判斷、同一輪 stage 之間的旗標（rc.stage_notes）、Actions 列、
       need_facts 補資料迴圈（build_planner／plan_validate 缺頁面時由 stage 抓完再呼叫）。
 部署狀態：未部署（GA 前不 live）。未實測（本機沒有整個 repo）。
 """
+import math
 from typing import Any, Callable, Optional, Tuple
 
 from ...common import serialize
@@ -28,6 +29,8 @@ ACTION_HERO = "冒險"
 ACTION_HIDE = "躲兵"            # v0.1.1（A6a2b；舊 hide_observe 的 observe 列叫「躲兵觀察」，新版只有 dry／live，一律「躲兵」）
 ACTION_OASIS = "綠洲掃描"      # v0.1.1（A6a2b）
 
+ROUND_S = 1800                # （v0.1.3，12.4）輪距：內建 30 分，不開 Config 鍵（使用者決定；依據 11/28 Actions 每 30 分一輪）。排程改變時要改這個常數。
+
 MAX_FACT_FETCHES = 6          # 一輪最多補幾次頁面資料（build_planner 檔頭寫 3～5 次）
 DETAIL_MAX = 300
 
@@ -43,6 +46,21 @@ def hero_here(rc: RunContext, vc: VillageContext) -> bool:
             return did == vc.did
     main = (rc.cfg or {}).get("main_did")
     return main is None or main == vc.did
+
+
+# ---------------------------------------------------------------- 輪距與截止時間（v0.1.3，12.4）
+def slot_free_s(snap, queue_slots: int) -> int:
+    """施工佇列「現在有空位」＝0，否則（滿了）取 snap.queue_free_in_s（最短剩餘秒數）。
+    統一用這個式子，不直接信 queue_free_in_s：observe 的定義本來就是未滿為 0，但 build 升級後回報的值曾不分有沒有空位。"""
+    if snap.queue_slots_used < queue_slots:
+        return 0
+    return max(0, int(snap.queue_free_in_s or 0))
+
+
+def deadline_s(slot_free: int) -> int:
+    """截止時間：每輪都在輪的起點執行，之後的輪是 ROUND_S 的整數倍；下一個「能開工」的輪＝佇列空出後的第一個輪。
+    deadline＝ROUND_S × max(1, ceil(slot_free ÷ ROUND_S))。例：現在就有空位→30 分；17 分後空出→30 分；31 分後空出→60 分。"""
+    return ROUND_S * max(1, math.ceil(max(0, slot_free) / ROUND_S))
 
 
 # ---------------------------------------------------------------- 同一輪 stage 之間的旗標
@@ -102,7 +120,10 @@ def run_with_facts(rc: RunContext, step: Callable[[BuildFacts], Tuple[Any, Optio
                 # v0.1.2：空地頁一個分頁只列一類建築（1 基礎、2 軍事、3 資源），要三頁合併才完整。
                 # 同一輪內路徑相同，observe 寫 Buildable 時抓過的頁會被 rc.get_page 的快取重用。
                 options[need.aid] = fetch_build_options(rc, need.aid)
-            except ParseError:
+            except ParseError as exc:
+                # v0.1.3：清單讀不到時是空 tuple，planner 會當成「該 gid 不在可蓋清單裡」；多寫一行原因才分得出
+                # 「頁面讀不到」與「真的不能蓋」（建城文件 9.3）。ParseError 的訊息只含頁面名稱與原因，不含頁面內容。
+                rc.warn(f"build_options 讀取失敗（aid={need.aid}）：{exc}；清單視為空")
                 options[need.aid] = ()
         else:
             raise ValueError(f"未知的 need_facts 種類：{need.kind}")
