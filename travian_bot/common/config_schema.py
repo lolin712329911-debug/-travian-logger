@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/common/config_schema.py（cm-08）
-版本：v0.1.1（A6a2：focus_mode 改 mode 鍵）｜v0.1（A1b）
+版本：v0.1.2（12.4：hero_focus_min_hours 預設 1.0→0.25；market_mode／troop_mode 說明標「尚未實作」）｜v0.1.1（A6a2：focus_mode 改 mode 鍵）｜v0.1（A1b）
 用途：Config 分頁的鍵登記（型別、預設、允許值、範圍、說明）、讀入時的型別轉換與驗證、
       由 Config 組出 ServerProfile（C11）與單村的 VillageContext（C9）。純函式，不讀環境變數、不開 Sheet。
 依賴：cm-01（models）、cm-04（modes）、cm-06（tribe_data）、cm-10（serialize）、cm-11（schema）、
@@ -119,8 +119,8 @@ KEYS: Tuple[KeySpec, ...] = (
     _k("focus_mode", "mode", "off", "英雄產量加成切換：" + _MODE_NOTE),
     _k("oasis_mode", "mode", "off", "綠洲掃描（△ 鍵名）：" + _MODE_NOTE),
     _k("hero_mode", "mode", "off", "英雄冒險（△ 鍵名）：" + _MODE_NOTE),
-    _k("market_mode", "mode", "off", "市場調度：" + _MODE_NOTE),
-    _k("troop_mode", "mode", "off", "運兵：" + _MODE_NOTE),
+    _k("market_mode", "mode", "off", "市場調度（尚未實作：目前沒有對應 stage，設什麼值都沒有作用）：" + _MODE_NOTE),
+    _k("troop_mode", "mode", "off", "運兵（尚未實作：目前沒有對應 stage，設什麼值都沒有作用）：" + _MODE_NOTE),
     # ---- 英雄 ----
     _k("hero_min_health", "int", 45, "英雄體力 ≤ 這個數字不出發（讀不到也不出發）", min=0, max=100),
     _k("hero_hard_min_health", "int", 60, "體力 > 此數字才可選困難冒險（hero_allowed 含 hard 才有作用）", min=0, max=100),
@@ -129,7 +129,7 @@ KEYS: Tuple[KeySpec, ...] = (
     _k("hero_transfer_min", "int", 20000, "需要轉的每種資源，道具庫存量都要 ≥ 此值才轉", min=0),
     _k("hero_transfer_max_gap", "int", 1000, "各資源缺口加總 > 此值就不轉", min=0),
     _k("hero_transfer_eta_min", "int", 45, "最快來襲 ETA ≤ 此分鐘數才處理", min=0),
-    _k("hero_focus_min_hours", "float", 1.0, "「加成」兩次切換至少間隔幾小時（防搶加成不看此值）", min=0),
+    _k("hero_focus_min_hours", "float", 0.25, "「加成」兩次切換至少間隔幾小時（防搶加成不看此值；預設 0.25＝15 分，輪距 30 分，不要設 0.5 以上否則會擋掉相鄰的輪）", min=0),
     _k("hero_guard_hidden", "int", 2000, "山洞每種資源隱藏量（守衛與插隊的來襲放寬用）", min=0),
     # ---- 插隊／躲兵參數 ----
     _k("fill_in_slack_min", "int", 0, "插隊允許把主目標開工時間拖慢幾分鐘，0＝不准", min=0),

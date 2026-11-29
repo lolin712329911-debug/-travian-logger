@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/common/tribe_data.py（cm-06）
-版本：v0.2（v0.65：補 tribe_display_name）｜v0.1（A1b）
+版本：v0.3（補城牆 gid 查詢，供 build 自動重建城牆）｜v0.2（v0.65：補 tribe_display_name）｜v0.1（A1b）
 用途：種族資料的唯一出口（§4.1 規則 6、開發檔規則 10）。TribeSpec／UnitSpec 是凍結的資料結構，
       取代舊 dispatch.py 的全域 UNIT_SPEED／UNIT_ATTACK／UNIT_CARRY／TRIBE。
       其他模組只能經此取得種族資料，程式碼不得用種族名稱字串判斷（check_arch TRIBE_STRING）。
@@ -19,6 +19,8 @@ travian_bot/common/tribe_data.py（cm-06）
   cranny_factor(spec)                    → 山洞倍率（int）
   global_unit_id(spec, unit_key)         → 全域單位 id 或 None（D-21 尚未定案）
   tribe_display_name(tribe_id)           → 顯示用名稱（只供顯示；判斷種族一律走 TribeSpec，v0.2）
+  wall_gid(spec)                         → 該族城牆 gid 或 None（v0.3）
+  wall_gid_by_tribe_id(tribe_id)         → 頁面 tribeId → 城牆 gid 或 None；含沒有 TribeSpec 的匈奴（v0.3）
 
 來源：舊 dispatch.py v1.8 的 TRIBES、TRIBE_ALIASES、resolve_tribe、tribe_from_state（✓ 已讀）；
       舊 travian_const.py 的 TRIBE_NAMES（種族 id，✓）。ROMAN_TRIBE_ID 不保留。
@@ -45,7 +47,11 @@ travian_bot/common/tribe_data.py（cm-06）
     所以 merchant_info 在 speed ≠ 1 時直接丟 TribeDataError，不用猜測值（本專案固定 1 倍速，不受影響；若改玩倍速服，
     先用 S3 實測再放開）。
   山洞：高盧 2 倍 △；其餘 1（官方種族說明只有高盧有山洞加成；埃及沒有資料，暫用 1）。
-  城牆 gid：高盧 33、羅馬 31、條頓 32（卡片 △）；埃及 42 ✗（只有 gid 表出現 42＝石墻，歸屬是推測）。
+  城牆 gid：羅馬 31、條頓 32、高盧 33、埃及 42、匈奴 43。v0.3 更新證據：✓ 2026-11-28 09:23 UTC 頁面
+    bootstrapData 顯示 31 只有種族 1、32 只有 2、33 只有 3、42 只有 6、43 只有 7（建城文件 13.1），
+    且玩家（埃及，tribeId 6）的 build_order `42:10` 即石墻；原「埃及 42 ✗ 推測」改為 ✓。
+    42、43 的對照仍只來自頁面資料，尚未見過這些城牆在遊戲內實際升級的樣本。
+    城牆固定在 40 號位（constants.py 註解），build 自動重建城牆時：先看 build_order 的城牆 gid，沒有才用本檔。
   陷阱 gid：高盧 36（卡片）。佇列：羅馬 2 條並行（舊 runner 檔頭 ✓），其他 1。
 """
 from dataclasses import dataclass
@@ -55,7 +61,8 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 from .schema import ValidationError
 
 __all__ = ["TribeDataError", "UnitSpec", "TribeSpec", "TRIBES", "get_tribe", "resolve_tribe", "tribe_from_state",
-           "tribe_keys_by_id", "merchant_info", "cranny_factor", "global_unit_id", "tribe_display_name"]
+           "tribe_keys_by_id", "merchant_info", "cranny_factor", "global_unit_id", "tribe_display_name",
+           "wall_gid", "wall_gid_by_tribe_id"]
 
 Res4 = Tuple[int, int, int, int]
 
@@ -184,6 +191,10 @@ _TRIBE_KEYS_BY_ID = {1: "roman", 2: "teuton", 3: "gaul", 6: "egyptian", 7: "hun"
 # 「高盧人」「埃及人」，用語差異見 D-31）；7 匈奴沿用舊 bot。其餘為語言包原文。
 _EXTRA_DISPLAY_NAMES = {0: "無種族", 4: "自然界", 5: "賴達族", 7: "匈奴", 8: "斯巴達人", 9: "維京人"}
 
+# 頁面 tribeId → 城牆 gid（v0.3；✓ 頁面 bootstrapData，見檔頭）。匈奴沒有 TribeSpec，只能由這張表查。
+# 有 TribeSpec 的族必須與 spec.wall_gid 一致（tests 以 _WALL_GID_BY_ID 對照）。
+_WALL_GID_BY_ID = {1: 31, 2: 32, 3: 33, 6: 42, 7: 43}
+
 # state 分頁 tribe 欄可能的寫法 → TRIBES 的鍵（舊 TRIBE_ALIASES ✓，加上單數鍵本身）
 _ALIASES = {
     "gaul": ("高盧", "高卢", "gaul", "gauls"),
@@ -274,3 +285,16 @@ def tribe_display_name(tribe_id: Any) -> str:
     if spec is not None:
         return spec.name
     return _EXTRA_DISPLAY_NAMES.get(tribe_id, f"種族 {tribe_id}")
+
+
+def wall_gid(spec: TribeSpec) -> Optional[int]:
+    """該族城牆 gid（羅馬 31、條頓 32、高盧 33、埃及 42）；沒有資料回 None。城牆固定在 40 號位。"""
+    return spec.wall_gid
+
+
+def wall_gid_by_tribe_id(tribe_id: Any) -> Optional[int]:
+    """頁面 tribeId → 城牆 gid。含沒有 TribeSpec 的匈奴（7 → 43）；tribeId 不是 int（含 bool、None）
+    或不認得回 None，不拋例外。"""
+    if isinstance(tribe_id, bool) or not isinstance(tribe_id, int):
+        return None
+    return _WALL_GID_BY_ID.get(tribe_id)

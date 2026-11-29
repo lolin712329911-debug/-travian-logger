@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/common/constants.py（cm-03）
-版本：v0.3（v0.65／v0.66：GID_NAMES 以台灣服語言包補齊，gid 11 改「穀倉」，新增 LANGPACK_ONLY_GIDS）｜v0.2（A2b：補 HERO_STATUS）｜v0.1（A1a-1）
+版本：v0.4（新增集結點／城牆的固定號位：RALLY_GID、RALLY_AID、WALL_AID、WALL_GIDS、fixed_slot()，供 build 自動重建）｜v0.3（v0.65／v0.66：GID_NAMES 以台灣服語言包補齊，gid 11 改「穀倉」，新增 LANGPACK_ONLY_GIDS）｜v0.2（A2b：補 HERO_STATUS）｜v0.1（A1a-1）
 用途：不會在執行時被改動的常數與純查表函式。不放邏輯、不 import 專案其他模組。
 依賴：無（只用標準庫 re）。
 部署狀態：未部署（GA 前不 live）。
@@ -114,6 +114,24 @@ BUILDING_AID_RANGE = (19, 40)
 
 # 村莊中心可以蓋新建築的空地範圍。39 固定是集結點、40 固定是城牆，不拿來蓋別的。
 FREE_SLOT_RANGE = (19, 38)
+
+# ---------------- 固定號位（v0.4）----------------
+# 集結點（gid 16）固定在 39 號位、城牆固定在 40 號位；兩者都不在 FREE_SLOT_RANGE，所以一般的「找空地」找不到。
+# 城牆 gid 依種族不同：31 羅馬、32 條頓、33 高盧、42 埃及、43 匈奴（✓ 2026-11-28 頁面 bootstrapData，見 tribe_data.py v0.3）。
+# 純常數與查表，不放邏輯。
+RALLY_GID = 16
+RALLY_AID = 39
+WALL_AID = 40
+WALL_GIDS = frozenset({31, 32, 33, 42, 43})
+
+
+def fixed_slot(gid):
+    """gid → 固定號位 aid；集結點 → 39，任一種族的城牆 → 40，其他回 None。"""
+    if gid == RALLY_GID:
+        return RALLY_AID
+    if gid in WALL_GIDS:
+        return WALL_AID
+    return None
 
 # 空地 build.php 的 &category=1/2/3 三個分頁（舊樣本 build1~3 已確認）
 BUILD_CATEGORIES = {1: "基礎", 2: "軍事", 3: "資源"}

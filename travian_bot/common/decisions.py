@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/common/decisions.py（cm-02）
-版本：v0.5（A3c：HideCandidate／HideDecision 定案、新增 LockDecision；HIDE_KINDS／HIDE_CODES／LOCK_KINDS）｜v0.4（A3b：ItemTransferDecision 加 kind、TRANSFER_KINDS）｜v0.3（A5a：ItemTransferDecision 改寫＋TransferLine；FOCUS_NAMES）｜v0.2（A3a：BuildDecision／GuardDecision／FillInDecision 定案；其餘仍為草案 ✗，待 A3b／A3c）｜v0.1（A1a-2）
+版本：v0.6（12.4：TRANSFER_KINDS 新增 ready_soon）｜v0.5（A3c：HideCandidate／HideDecision 定案、新增 LockDecision；HIDE_KINDS／HIDE_CODES／LOCK_KINDS）｜v0.4（A3b：ItemTransferDecision 加 kind、TRANSFER_KINDS）｜v0.3（A5a：ItemTransferDecision 改寫＋TransferLine；FOCUS_NAMES）｜v0.2（A3a：BuildDecision／GuardDecision／FillInDecision 定案；其餘仍為草案 ✗，待 A3b／A3c）｜v0.1（A1a-2）
 用途：各 domain 決策的回傳結構（domain 回傳、actions 吃進去、app/stages 串接，§4.1 補充規則 1）：
       BuildTarget、BuildDecision、GuardDecision、FillInDecision、FocusDecision、
       ItemTransferDecision、AdventureDecision、HideCandidate、HideDecision、ExecResult。
@@ -43,8 +43,9 @@ FOCUS_NAMES = ("balanced", "wood", "clay", "iron", "crop")
 #   transfer→transfer、affordable→affordable、no_incoming→not_needed、queue_busy→queue_busy、no_data→no_data、
 #   gap_too_big／over_capacity／inventory_low 同名；mode_off 不在 domain（由 stage 用 modes 處理）。
 #   gap_too_big／over_capacity／inventory_low 時呼叫端改選「現有資源付得起」的項目（舊註解）。
+#   v0.6（12.4）新增 ready_soon：目標約在下一個能開工的輪之前會自己湊齊（ready_in_s ≤ deadline_s），不轉。
 TRANSFER_KINDS = ("transfer", "affordable", "not_needed", "queue_busy",
-                  "gap_too_big", "over_capacity", "inventory_low", "no_data")
+                  "gap_too_big", "over_capacity", "inventory_low", "no_data", "ready_soon")
 # v0.5（A3c）：躲兵決策的值域（tuple 不進 __all__）。舊 hide_troops.Plan.action／code 的對應：skip／wait／go 同名；
 #   code：no_units、unknown_speed、weak、no_future、too_close、no_oasis 同名；too_far 是 wait 的原因；go 的 code 舊為空字串、新為 ok。
 HIDE_KINDS = ("skip", "wait", "go")

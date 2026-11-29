@@ -3,6 +3,7 @@
 """
 travian_bot/common/models.py（cm-01）
 版本：v0.2（A6a1）｜對應契約 C-v0.7（全部 ✗ 草案，待 B1／B6 用真實樣本修正）
+      v0.2.1（12.6）只改註解：queue_free_in_s 說明（佇列未滿＝0、滿了＝各項最短剩餘），欄位與型別不變。
       v0.2 唯一變動：C2 VillageSnapshot.hidden 改 Optional[Res4]（D-32）；v0.1（A1a-2）｜C-v0.5
 用途：契約資料結構（dataclass；欄位、型別、規則完全依 §6.1／§6.2，即 schema.CONTRACT_SPECS）。
       VillageRef(C1)、VillageSnapshot(C2)、TransferPlan(C3)、TroopMovePlan(C4)、ActionRow(C5)、
@@ -221,7 +222,7 @@ class VillageSnapshot(_Contract):
     cap_wh: int
     cap_gr: int
     hidden: Optional[Res4]                  # 山洞可隱藏量；未知＝None（v0.69／D-32，C-v0.7；不得用 0 充數）
-    queue_free_in_s: int                    # 0＝佇列空閒
+    queue_free_in_s: int                    # 佇列未滿（還有空位）＝0；滿了＝各項施工最短剩餘秒數（stage 用 _util.slot_free_s 統一判斷）
     queue_slots_used: int
     next_target: Optional[BuildTarget]
     merchants: Optional[Merchants]          # 市場 0 級為 None
