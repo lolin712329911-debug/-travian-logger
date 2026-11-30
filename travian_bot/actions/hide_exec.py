@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/actions/hide_exec.py（ac-06）
-版本：v0.1.2（A5b；近期佔領檢查改為可選，預設關閉；第一步失敗時附診斷）
+版本：v0.1.3（A5b；v0.1.3：POST 網址改 building?id=16&tt=2；第一步失敗診斷改抓真正的錯誤文字／轉址資訊）｜v0.1.2（近期佔領檢查改為可選，預設關閉；第一步失敗時附診斷）
 用途：send_troops(gw, did, decision, mode, *, map_half, …) → ExecResult：照 domain 的 HideDecision 派兵躲避（搶奪空綠洲）。
       兩步驟＋確認頁核對＋送出後重讀概況確認。另有純函式 confirm_matches、confirm_ok、recent_occupy（舊 hide_troops 的核對邏輯）。
 依賴：if-02（Gateway）、ps-06（parse_overview、parse_send_confirm）、cm-02（HideDecision、ExecResult）、cm-04（Mode）、
@@ -29,10 +29,15 @@ travian_bot/actions/hide_exec.py（ac-06）
      原因：舊規則等於「近 48 小時內有任何佔領事件就不派」，實測（2026-11-22）把候選全擋、躲兵一直 skipped。要恢復舊行為傳 True。
      被擋時的 detail 會附命中的事件原文（前 30 字），方便診斷。
   6. 不重試：確認頁之前的任何失敗只回報該候選並換下一個（沒有送出）；第三步 POST 之後一律以重讀概況為準，重讀失敗標「結果不明」。
+v0.1.3 修正：718.7 的表單 action 是 /building?id=16&tt=2；舊路徑 build.php?gid=16&tt=2 若被轉址，POST 會變 GET、body 遺失，
+  回來的是空白第一步表單（log：「不是送兵確認頁（沒有 troopSendForm）」）。SEND_PATH／OVERVIEW_PATH 改用新路徑。
+  舊診斷 err='error' in 頁面文字 恆為真（每頁都有 errorDialog 腳本），改為擷取頁面上真正的錯誤元素文字、最終網址、轉址次數、回填座標。
 安全：英雄永遠不帶；checksum 是 token，只存在於記憶體中的 POST 本文，不進 detail／例外訊息。
 """
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlencode
+
+from bs4 import BeautifulSoup
 
 from ..common.decisions import ExecResult, HideCandidate, HideDecision
 from ..common.geo import map_id as geo_map_id
@@ -44,8 +49,8 @@ from ..parsers.rally import parse_overview, parse_send_confirm
 
 __all__ = ["SEND_PATH", "OVERVIEW_PATH", "RECENT_MARKERS", "confirm_matches", "confirm_ok", "recent_occupy", "send_troops"]
 
-SEND_PATH = "build.php?gid=16&tt=2"          # ✓ Asia 8 第一步表單 action、S17d 確認頁 form action（同一網址）
-OVERVIEW_PATH = "build.php?gid=16&tt=1"
+SEND_PATH = "building?id=16&tt=2"            # v0.1.3：718.7 第一步表單 action（舊 build.php?gid=16&tt=2 可能被轉址而丟掉 POST body）
+OVERVIEW_PATH = "building?id=16&tt=1"
 RECENT_MARKERS = ("今天", "昨天", "分鐘", "小時")      # 舊 recent_occupy_warning；✗ 只見 zh-TW
 _FORM_HEADERS = {"Content-Type": "application/x-www-form-urlencoded"}
 _UNIT_KEYS = tuple(f"u{i}" for i in range(1, 11))
@@ -133,6 +138,30 @@ def _step3_body(info: SendConfirm) -> str:
                ("troops[0][catapultTarget2]", info.catapult_target2 or ""),
                ("troops[0][villageId]", str(info.village_did))]
     return urlencode(fields)
+
+
+def _diagnose(r1: Any, sent_xy: Sequence[int]) -> str:
+    """第一步失敗的診斷（不含 token）：長度、確認頁特徵、最終網址、轉址次數、頁面上真正的錯誤文字、表單回填座標。"""
+    if r1 is None:
+        return ""
+    t = getattr(r1, "text", "") or ""
+    hist = getattr(r1, "history", None)
+    out = (f"｜status={getattr(r1, 'status', '?')} len={len(t)} form={'troopSendForm' in t}"
+           f" btn={'confirmSendTroops' in t} url={str(getattr(r1, 'url', '?'))[-40:]}"
+           f" redirects={len(hist) if hist is not None else '?'}")
+    try:
+        soup = BeautifulSoup(t, "html.parser")
+        msgs = []
+        for el in soup.select('[class*="error"], [class*="Error"], .alert, .message'):
+            tx = " ".join(el.get_text(" ", strip=True).split())[:60]
+            if tx and tx not in msgs:
+                msgs.append(tx)
+        x_el, y_el = soup.select_one("input#xCoordInput"), soup.select_one("input#yCoordInput")
+        echo = f"{x_el.get('value') if x_el else None}|{y_el.get('value') if y_el else None}"
+        out += f" msgs={msgs[:3]} echo_xy={echo}(送出 {sent_xy[0]}|{sent_xy[1]})"
+    except Exception as e:  # 診斷不能害主流程
+        out += f" diag_err={type(e).__name__}"
+    return out
 
 
 # ---------------------------------------------------------------- 決策檢查
@@ -223,12 +252,7 @@ def send_troops(gw: Gateway, did: int, decision: HideDecision, mode: Mode, *, ma
                 continue
             conf = parse_send_confirm(r1.text)
         except (RuntimeError, ParseError) as e:
-            # 診斷（不含 token）：例外訊息前 60 字＋回應長度＋是否有確認頁表單／確認鈕
-            diag = ""
-            if r1 is not None:
-                t = getattr(r1, "text", "") or ""
-                diag = (f"｜len={len(t)} form={'troopSendForm' in t} btn={'confirmSendTroops' in t}"
-                        f" err={'error' in t.lower()}")
+            diag = _diagnose(r1, (cand.x, cand.y))
             tried.append(f"{tag} 第一步失敗：{type(e).__name__}：{str(e)[:60]}{diag}")
             continue
         same, why = confirm_matches(conf, units, (cand.x, cand.y), did)
