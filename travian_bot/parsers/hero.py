@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/parsers/hero.py（ps-05）
-版本：v0.2（A5a：新增 parse_hero_attributes、parse_focus_set、parse_transfer_state）｜v0.1（A2b）
+版本：v0.2.1（目前沒有冒險時不核對表格：JSON 是空清單就直接回空，不再因表格列數不同誤報 ParseError）｜v0.2（A5a：新增 parse_hero_attributes、parse_focus_set、parse_transfer_state）｜v0.1（A2b）
 用途：英雄狀態（HUD＋冒險頁 JSON 合併）與冒險清單（JSON，已渲染表格時逐列核對）的解析。
       純函式：HTML 進、資料出，不碰網路、不碰 Sheet。
 依賴：cm-09（parsed）、cm-03（constants，BIDI）、cm-11（schema，ParseError）。
@@ -242,10 +242,12 @@ def parse_adventures(html: str) -> Tuple[Adventure, ...]:
             raise ParseError(_PAGE, f"第 {i + 1} 筆冒險缺少必要欄位或型別不符")
         items.append(a)
 
+    if not items:
+        return ()          # v0.2.1：沒有冒險＝空清單；渲染頁可能有提示列，不拿來和 JSON 比
     rows = _table_rows(html)
     if rows is not None:
         if len(rows) != len(items):
-            raise ParseError(_PAGE, "表格列數與 JSON 筆數不一致")
+            raise ParseError(_PAGE, f"表格列數與 JSON 筆數不一致（表格 {len(rows)}、JSON {len(items)}）")
         for i, (r, a) in enumerate(zip(rows, items)):
             if a["place"] not in r["classes"]:          # 地點以 JSON 為準：表格圖片 class 要含 JSON 的地點（新地形也能對上）
                 raise ParseError(_PAGE, f"第 {i + 1} 列的地點與 JSON 不一致")
