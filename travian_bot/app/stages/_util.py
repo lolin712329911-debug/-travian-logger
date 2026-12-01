@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/stages/_util.py（A6a2 共用小工具；卡片沒列，交接區塊要補記）
-版本：v0.1.3（12.4：新增 ROUND_S／slot_free_s／deadline_s；build_options 讀頁失敗時 rc.warn 一行原因）｜v0.1.2（GA-fix8：build_options 改用 observe.fetch_build_options，抓空地的三個分頁；原本只抓預設分頁，研究院等軍事／資源建築不在清單裡）｜v0.1.1（A6a2b：加 ACTION_HIDE／ACTION_OASIS、set_hide_context／hide_context_of）｜v0.1（A6a2）
+版本：v0.1.4（新增 has_rally_point：hero／hide 共用，集結點要等級 ≥ 1 才算有）｜v0.1.3（12.4：新增 ROUND_S／slot_free_s／deadline_s；build_options 讀頁失敗時 rc.warn 一行原因）｜v0.1.2（GA-fix8：build_options 改用 observe.fetch_build_options，抓空地的三個分頁；原本只抓預設分頁，研究院等軍事／資源建築不在清單裡）｜v0.1.1（A6a2b：加 ACTION_HIDE／ACTION_OASIS、set_hide_context／hide_context_of）｜v0.1（A6a2）
 用途：A6a2 各 stage 共用的幾個函式：英雄所在村判斷、同一輪 stage 之間的旗標（rc.stage_notes）、Actions 列、
       need_facts 補資料迴圈（build_planner／plan_validate 缺頁面時由 stage 抓完再呼叫）。
 部署狀態：未部署（GA 前不 live）。未實測（本機沒有整個 repo）。
@@ -11,10 +11,12 @@ import math
 from typing import Any, Callable, Optional, Tuple
 
 from ...common import serialize
+from ...common.constants import RALLY_GID
 from ...common.decisions import BuildDecision, BuildFacts, BuildTarget, FactsNeed
 from ...common.models import ActionRow, HideContext, VillageContext, clip_text
 from ...common.modes import Mode
 from ...common.schema import ParseError
+from ...infra.gateway import GatewayError
 from ...parsers.buildings import parse_building_cost
 from ...parsers.village import parse_dorf2
 from ..observe import fetch_build_options
@@ -46,6 +48,17 @@ def hero_here(rc: RunContext, vc: VillageContext) -> bool:
             return did == vc.did
     main = (rc.cfg or {}).get("main_did")
     return main is None or main == vc.did
+
+
+# ---------------------------------------------------------------- 集結點（v0.1.4；hero／hide 共用）
+def has_rally_point(rc: RunContext) -> Optional[bool]:
+    """dorf2 有沒有「已蓋好」的集結點（gid 16 且等級 ≥ 1；從零蓋、還在施工的 L0 不算，冒險與派兵仍會被拒）。
+    dorf2 讀不到或解析失敗回 None（呼叫端照舊流程）。dorf2 取自 rc.get_page（observe 已抓過，不多請求）。"""
+    try:
+        d2 = parse_dorf2(rc.get_page("dorf2.php"))
+    except (GatewayError, ParseError):
+        return None
+    return any(sl.gid == RALLY_GID and (sl.level or 0) >= 1 for sl in d2.slots)
 
 
 # ---------------------------------------------------------------- 輪距與截止時間（v0.1.3，12.4）

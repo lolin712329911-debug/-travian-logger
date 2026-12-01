@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/stages/hero.py（ap-17）
-版本：v0.4.1（集結點要等級 ≥ 1 才算有；施工中的 L0 不算）｜v0.4（沒有集結點時略過並寫 skipped，比照 hide.py v0.2）｜v0.3（click_adventure 傳 allow_hard）｜v0.2（hero_allowed 字串拆分修正）｜v0.1（A6a2）
+版本：v0.4.2（集結點判斷搬到 _util.has_rally_point，與 hide 共用）｜v0.4.1（集結點要等級 ≥ 1 才算有；施工中的 L0 不算）｜v0.4（沒有集結點時略過並寫 skipped，比照 hide.py v0.2）｜v0.3（click_adventure 傳 allow_hard）｜v0.2（hero_allowed 字串拆分修正）｜v0.1（A6a2）
 用途：英雄冒險 stage（帳號級）：讀英雄 → domain.adventure 決策 → actions.hero_exec 點冒險 → 寫 Actions（動作「冒險」）。
 依賴：ap-03、ap-06、dm-06、ac-05、if-07、cm-02。
 部署狀態：未部署（GA 前不 live）。未實測。
@@ -21,17 +21,14 @@ travian_bot/app/stages/hero.py（ap-17）
      沒集結點時按鈕可能 disabled（skipped）也可能被拒（failed，整輪 exit code 1），不如先擋。
      dorf2 取自 rc.get_page（observe 已抓過，不多請求）；dorf2 讀不到就照舊流程。
 """
-from typing import Optional
-
 from ...actions.hero_exec import ADVENTURES_PATH, click_adventure, read_hero
-from ...common.constants import RALLY_GID
 from ...common.models import StageResult
 from ...common.modes import Mode
 from ...common.schema import ParseError
 from ...domain.adventure import AdventureSettings, decide_adventure
 from ...infra.gateway import GatewayError
 from ...parsers.hero import parse_adventures
-from ...parsers.village import parse_dorf1, parse_dorf2
+from ...parsers.village import parse_dorf1
 from ..run_context import RunContext
 from ..stage_base import Stage
 from . import _util as U
@@ -63,16 +60,6 @@ def _settings(cfg) -> AdventureSettings:
                              skip_on_incoming=bool(cfg.get("hero_skip_on_incoming", False)))
 
 
-def _has_rally_point(rc: RunContext) -> Optional[bool]:
-    """dorf2 有沒有「已蓋好」的集結點（gid 16 且等級 ≥ 1；從零蓋、還在施工的 L0 不算，冒險仍會被拒）；
-    dorf2 讀不到或解析失敗回 None（呼叫端照舊流程）。"""
-    try:
-        d2 = parse_dorf2(rc.get_page("dorf2.php"))
-    except (GatewayError, ParseError):
-        return None
-    return any(sl.gid == RALLY_GID and (sl.level or 0) >= 1 for sl in d2.slots)
-
-
 def run(rc: RunContext, vc, snap, mode: Mode) -> StageResult:
     did = (rc.cfg or {}).get("main_did")
     if not isinstance(did, int) or isinstance(did, bool) or did < 1:
@@ -102,7 +89,7 @@ def run(rc: RunContext, vc, snap, mode: Mode) -> StageResult:
         row = U.make_row(rc, did, U.ACTION_HERO, mode, "skipped", dec.reason)
         return StageResult(status="ok", actions=[row])
 
-    if _has_rally_point(rc) is False:
+    if U.has_rally_point(rc) is False:
         return StageResult(status="ok", actions=[U.make_row(rc, did, U.ACTION_HERO, mode, "skipped",
                                                             "沒集結點（39 號位是空地，或集結點還在施工、等級 0），英雄不能冒險")])
 
