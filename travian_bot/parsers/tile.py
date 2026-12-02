@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/parsers/tile.py（ps-09）
-版本：v0.1（A2b）
+版本：v0.1.1（718.7：#village_info 的村莊連結是 /map?x=&y=，不再要求網址含 karte.php，否則 owner_village 恆為 None）｜v0.1（A2b）
 用途：綠洲格詳情（`/api/v1/map/tile-details` 回傳 JSON 的 `html` 欄，根節點 `div#tileDetails`）的解析。
       純函式：HTML 進、資料出，不連遊戲、不連 Sheet。
 依賴：cm-09（parsed）、cm-11（schema，ParseError）。不依賴 cm-03、cm-07：座標與地圖格編號只取自網址、數字用 `\\d` 取，
@@ -110,7 +110,7 @@ def _owner(root: Any) -> Tuple[Optional[int], Optional[int], Optional[Tuple[int,
             if m:
                 alliance = int(m.group(1))
                 continue
-        if village is None and "karte.php" in href:
+        if village is None:                          # v0.1.1：舊服是 karte.php?x=&y=，718.7 是 /map?x=&y=；只看有沒有 x、y 參數
             x, y = _int_in(_X_RE, href), _int_in(_Y_RE, href)
             if x is not None and y is not None:
                 village = (x, y)
