@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/stages/item_transfer.py（ap-11）
-版本：v0.7（12.4：ready_soon——目標約在下一個能開工的輪之前會自己湊齊就不轉（先以 state＝None 問，不讀道具庫、不寫列）；目標預判搬到 _target.py 與 focus 共用）｜v0.6（12.4／12.7：precondition 拿掉 hero_here——冒險中也能轉，使用者確認；item_transfer_exec 只帶 villageId，不檢查英雄位置）｜v0.5（預判與 build v0.4 一致：plan_with_order 傳 rebuild_fixed＝True，39（集結點）、40（城牆）是空地就先預判重建；沒有 build_order 也先看集結點）｜v0.4（把「已有目標之後的轉移」拆成 transfer_for_target，build stage 建完一棟後可再轉一次；行為不變）｜v0.3（功能2：有 build_order 也預判目標（照 fill_in.py 的驗證＋plan_with_order 流程）；不管來襲，付不起且道具庫夠就轉；轉成功後一併清掉 build.php?id= 的頁面快取；預判失敗寫一列原因）｜v0.2（建城前自己預判目標，不再依賴 snapshot.next_target）｜v0.1.2（A6a2＋診斷輸出（print，不依賴 logging 設定）；只加 log 與 Actions detail 的道具庫存量，判斷邏輯不變）
+版本：v0.8（ready_soon 的門檻改為 15 分鐘：道具庫轉移自己用 READY_SOON_S＝900 秒，不再用 _util.deadline_s 的 30 分鐘；focus、guard 不受影響）｜v0.7（12.4：ready_soon——目標約在下一個能開工的輪之前會自己湊齊就不轉（先以 state＝None 問，不讀道具庫、不寫列）；目標預判搬到 _target.py 與 focus 共用）｜v0.6（12.4／12.7：precondition 拿掉 hero_here——冒險中也能轉，使用者確認；item_transfer_exec 只帶 villageId，不檢查英雄位置）｜v0.5（預判與 build v0.4 一致：plan_with_order 傳 rebuild_fixed＝True，39（集結點）、40（城牆）是空地就先預判重建；沒有 build_order 也先看集結點）｜v0.4（把「已有目標之後的轉移」拆成 transfer_for_target，build stage 建完一棟後可再轉一次；行為不變）｜v0.3（功能2：有 build_order 也預判目標（照 fill_in.py 的驗證＋plan_with_order 流程）；不管來襲，付不起且道具庫夠就轉；轉成功後一併清掉 build.php?id= 的頁面快取；預判失敗寫一列原因）｜v0.2（建城前自己預判目標，不再依賴 snapshot.next_target）｜v0.1.2（A6a2＋診斷輸出（print，不依賴 logging 設定）；只加 log 與 Actions detail 的道具庫存量，判斷邏輯不變）
 用途：英雄道具庫 → 村莊轉資源 stage：next_target 付不起時，domain.item_transfer 決定轉哪些，
       actions.item_transfer_exec 送出並驗證，寫一列 Actions（動作「轉移」）。僅英雄所在村。
 依賴：ap-03、ap-06、dm-05、ac-03、if-07、cm-02。
@@ -53,6 +53,10 @@ from ._target import ERR_PREFIX as _ERR_PREFIX, resolve_target as _resolve_targe
 __all__ = ["STAGE", "precondition", "run", "transfer_for_target"]
 
 _log = logging.getLogger("item_transfer")
+
+# v0.8：目標約在這麼多秒內會自己湊齊就不轉（ready_soon）。原本是 _util.deadline_s（佇列有空位時 1800 秒），這裡壓到 900 秒＝15 分鐘；
+# 只影響道具庫轉移（run 與 build 的 _transfer_again 都走 transfer_for_target）。
+READY_SOON_S = 900
 
 
 class log:  # noqa: N801  診斷用：同時走 logging 與 print（GitHub log 一定看得到）
@@ -108,7 +112,7 @@ def transfer_for_target(rc: RunContext, vc: VillageContext, snap: VillageSnapsho
         return StageResult(status="skipped", note="施工佇列已滿，不轉")
 
     # v0.7：先以 state＝None 問一次 ready_soon——目標約在下一個能開工的輪之前會自己湊齊就不轉（省一個請求，也不寫列，避免每輪一列）
-    deadline = U.deadline_s(U.slot_free_s(snap, vc.build_settings.queue_slots))
+    deadline = min(U.deadline_s(U.slot_free_s(snap, vc.build_settings.queue_slots)), READY_SOON_S)
     pre = decide_item_transfer(need, None, queue_busy, eta, settings, ready_in_s=t.ready_in_s, deadline_s=deadline)
     if pre.kind == "ready_soon":
         log.info("item_transfer 略過：%s", pre.reason)
