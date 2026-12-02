@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/common/config_schema.py（cm-08）
-版本：v0.1.2（12.4：hero_focus_min_hours 預設 1.0→0.25；market_mode／troop_mode 說明標「尚未實作」）｜v0.1.1（A6a2：focus_mode 改 mode 鍵）｜v0.1（A1b）
+版本：v0.1.3（新增躲兵策略鍵 hide_strategy／hide_reinforce_x／hide_reinforce_y）｜v0.1.2（12.4：hero_focus_min_hours 預設 1.0→0.25；market_mode／troop_mode 說明標「尚未實作」）｜v0.1.1（A6a2：focus_mode 改 mode 鍵）｜v0.1（A1b）
 用途：Config 分頁的鍵登記（型別、預設、允許值、範圍、說明）、讀入時的型別轉換與驗證、
       由 Config 組出 ServerProfile（C11）與單村的 VillageContext（C9）。純函式，不讀環境變數、不開 Sheet。
 依賴：cm-01（models）、cm-04（modes）、cm-06（tribe_data）、cm-10（serialize）、cm-11（schema）、
@@ -57,6 +57,7 @@ SCHEMA_VERSION = 1
 DEFAULT_TRIBE = "gaul"          # C11 預設；非此值啟用時警告「未驗證」
 _HERO_ALLOWED = ("normal", "hard")
 _EXPOSURE = ("incoming", "always")
+_HIDE_STRATEGY = ("raid", "reinforce")
 
 
 @dataclass(frozen=True)
@@ -135,6 +136,11 @@ KEYS: Tuple[KeySpec, ...] = (
     _k("fill_in_slack_min", "int", 0, "插隊允許把主目標開工時間拖慢幾分鐘，0＝不准", min=0),
     _k("hide_min_attack", "int", 20, "躲兵派出兵力攻擊力合計必須「大於」此數；沒列攻擊力的兵種算 0", min=0),
     _k("hide_wait_max_s", "int", 180, "躲兵：自己的兵在幾秒內歸來且來得及，就等到歸來再派；0＝不等", min=0),
+    _k("hide_strategy", "enum", "raid",
+       "躲兵方式：raid（搶奪空綠洲，會返回；預設）／reinforce（增援自己占領的固定綠洲，兵留在那邊、不自動撤回）",
+       allowed=_HIDE_STRATEGY),
+    _k("hide_reinforce_x", "int", None, "hide_strategy＝reinforce 時的目標綠洲 X 座標（自己占領的綠洲；與 Y 要同時填）", nullable=True),
+    _k("hide_reinforce_y", "int", None, "hide_strategy＝reinforce 時的目標綠洲 Y 座標（與 X 要同時填）", nullable=True),
     # ---- 市場（C7）----
     _k("market_max_per_ship", "int", 0, "每趟商人最多送多少，0＝不限", min=0),
     _k("market_min_ship", "int", 200, "太小不送（✗ 草案）", min=0),
