@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/domain/hide_plan.py（dm-07）
-版本：v0.1（A3c）
+版本：v0.2（新增 plan_reinforce：固定目標、不返回）｜v0.1（A3c）
 用途：躲兵計畫（純函式）。給定家、候選綠洲、在家兵力、現在與來襲到達時間，算出每個綠洲「現在出發」的
       單程／返回時間與撐過哪幾波，並提供推薦（recommend）。不碰網路、不讀全域、不讀時區（時間一律 epoch 秒）。
 依賴：cm-01（HideContext）、cm-02（HideCandidate）、cm-06（tribe_data）、cm-07（geo）。
@@ -15,6 +15,7 @@ travian_bot/domain/hide_plan.py（dm-07）
   plan_at_speed(ctx, speed, now_ts, arrivals_ts, *, map_half, margin=30) → list[HideCandidate]（依距離、座標排序）
   plan(ctx, units, now_ts, arrivals_ts, *, map_half, margin=30, server_speed=1) → list[HideCandidate]
   recommend(candidates, include_unverified=False) → HideCandidate 或 None
+  plan_reinforce(ctx, target, speed, now_ts, arrivals_ts, *, map_half) → HideCandidate（v0.2：增援固定綠洲；兵留在那邊，不返回）
 
 來源：舊 dispatch.py v1.8（✓ 已讀）的 plan、recommend、TRIBES 兵種表；舊 hide_troops.decide 的速度選取（最慢者）。
 套用（五條都成立，§5.1）：公式與舊 plan 相同（距離環繞、單程＝round(距離÷速度×3600)、back＝now＋2×單程、
@@ -32,7 +33,8 @@ from ..common import geo, tribe_data
 from ..common.decisions import HideCandidate
 from ..common.models import HideContext
 
-__all__ = ["ESCAPE_UNITS", "unit_speeds", "unit_attacks", "slowest_speed", "plan_at_speed", "plan", "recommend"]
+__all__ = ["ESCAPE_UNITS", "unit_speeds", "unit_attacks", "slowest_speed", "plan_at_speed", "plan", "recommend",
+           "plan_reinforce"]
 
 # 可拿來避難的兵種（見檔頭說明）。英雄（hero）永遠不在內。
 ESCAPE_UNITS = tuple(f"u{i}" for i in range(1, 7))
@@ -102,3 +104,19 @@ def recommend(candidates: Sequence[HideCandidate], include_unverified: bool = Fa
         if not c.missed and (c.safe is True or include_unverified):
             return c
     return None
+
+
+def plan_reinforce(ctx: HideContext, target: Sequence[int], speed: float, now_ts: int, arrivals_ts: Sequence[int], *,
+                   map_half: int) -> HideCandidate:
+    """v0.2：增援固定綠洲（自己占領的綠洲）的單一候選。兵留在綠洲、不返回，所以沒有 back／margin 的問題：
+    現在出發之後本村就沒有這批兵，未來每一波來襲（a > now）都算撐過；covered＝全部未來來襲，missed 為空。
+    one_way_s 只供記錄（單程估算，以確認頁為準）；back_ts 為 None（不返回）；safe＝True（由 hide_exec 以即時驗證核對「已佔領且是自己的」）。
+    target＝(x, y)；speed 是格／時（已含倍速），未知速度由呼叫端先用 slowest_speed 擋掉（None 就不要呼叫）。
+    座標超出 ±map_half 丟 GeoError。"""
+    x, y = int(target[0]), int(target[1])
+    mid = geo.map_id(x, y, map_half)
+    d = geo.distance((ctx.home_x, ctx.home_y), (x, y), map_half)
+    return HideCandidate(
+        x=x, y=y, kind="own_oasis", distance=d, safe=True, map_id=mid,
+        one_way_s=geo.travel_seconds(d, speed), back_ts=None,
+        covered=tuple(a for a in sorted(arrivals_ts) if a > now_ts), missed=())
