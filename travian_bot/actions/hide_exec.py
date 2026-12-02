@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/actions/hide_exec.py（ac-06）
-版本：v0.1.3（A5b；v0.1.3：POST 網址改 building?id=16&tt=2；第一步失敗診斷改抓真正的錯誤文字／轉址資訊）｜v0.1.2（近期佔領檢查改為可選，預設關閉；第一步失敗時附診斷）
+版本：v0.2.0（新增 send_reinforce／confirm_ok_reinforce：增援自己占領的固定綠洲，eventType 5，兵留在綠洲、不返回；confirm_matches 加 event_type 參數，預設仍是搶奪）｜v0.1.3（A5b；v0.1.3：POST 網址改 building?id=16&tt=2；第一步失敗診斷改抓真正的錯誤文字／轉址資訊）｜v0.1.2（近期佔領檢查改為可選，預設關閉；第一步失敗時附診斷）
 用途：send_troops(gw, did, decision, mode, *, map_half, …) → ExecResult：照 domain 的 HideDecision 派兵躲避（搶奪空綠洲）。
       兩步驟＋確認頁核對＋送出後重讀概況確認。另有純函式 confirm_matches、confirm_ok、recent_occupy（舊 hide_troops 的核對邏輯）。
 依賴：if-02（Gateway）、ps-06（parse_overview、parse_send_confirm）、cm-02（HideDecision、ExecResult）、cm-04（Mode）、
@@ -32,6 +32,14 @@ travian_bot/actions/hide_exec.py（ac-06）
 v0.1.3 修正：718.7 的表單 action 是 /building?id=16&tt=2；舊路徑 build.php?gid=16&tt=2 若被轉址，POST 會變 GET、body 遺失，
   回來的是空白第一步表單（log：「不是送兵確認頁（沒有 troopSendForm）」）。SEND_PATH／OVERVIEW_PATH 改用新路徑。
   舊診斷 err='error' in 頁面文字 恆為真（每頁都有 errorDialog 腳本），改為擷取頁面上真正的錯誤元素文字、最終網址、轉址次數、回填座標。
+v0.2.0（增援固定綠洲；與 send_troops 的差異）
+  1. 目標是使用者自己占領的綠洲（Config hide_reinforce_x／y），不是空綠洲：即時驗證沿用 verify（oasis_exec.verify_oasis），但判斷改成
+     「已佔領（occupied）且 owner_village 在 own_villages 內」；TileSafety.safe 對已佔領格恆為 False，不能用。不是自己的 → failed（設定錯誤，不換候選）。
+  2. eventType 5（增援）。✓ 派兵頁 718.7 的 radio：5 增援、3 攻擊正常、4 攻擊搶奪；SendConfirm.event_type 已認 3／4／5（parsed.py 註解有增援確認頁樣本）。
+  3. 兵留在綠洲，沒有「返回」：confirm_ok_reinforce 只核對送出時間早於第一波（scope[0]），不看返回時間與 margin。
+  4. 送出後重讀概況，找 link_did＝目標 map id 的 out* 移動（不含 outHero）；✗ 增援的 class 很可能是 outSupply（概況樣本有見過 outSupply，
+     但沒有標明是增援）。找不到 → failed「請人工確認（不重試）」，與搶奪相同的保守做法。
+  5. **不撤回**：停在綠洲的兵不在 RallyOverview.movements（無種類 class），units_away 固定 None（D1 才擴充），這版只送不撤，撤回要手動。
 安全：英雄永遠不帶；checksum 是 token，只存在於記憶體中的 POST 本文，不進 detail／例外訊息。
 """
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -47,7 +55,8 @@ from ..common.schema import ParseError
 from ..infra.gateway import Gateway
 from ..parsers.rally import parse_overview, parse_send_confirm
 
-__all__ = ["SEND_PATH", "OVERVIEW_PATH", "RECENT_MARKERS", "confirm_matches", "confirm_ok", "recent_occupy", "send_troops"]
+__all__ = ["SEND_PATH", "OVERVIEW_PATH", "RECENT_MARKERS", "confirm_matches", "confirm_ok", "confirm_ok_reinforce", "recent_occupy",
+           "send_troops", "send_reinforce"]
 
 SEND_PATH = "building?id=16&tt=2"            # v0.1.3：718.7 第一步表單 action（舊 build.php?gid=16&tt=2 可能被轉址而丟掉 POST body）
 OVERVIEW_PATH = "building?id=16&tt=1"
@@ -55,6 +64,8 @@ RECENT_MARKERS = ("今天", "昨天", "分鐘", "小時")      # 舊 recent_occu
 _FORM_HEADERS = {"Content-Type": "application/x-www-form-urlencoded"}
 _UNIT_KEYS = tuple(f"u{i}" for i in range(1, 11))
 _EVENT_RAID = 4                                          # ✓ SendConfirm.event_type：搶奪
+_EVENT_REINFORCE = 5                                     # ✓ 增援（派兵頁 718.7 radio value＝5）
+_EVENT_NAMES = {_EVENT_RAID: "搶奪", _EVENT_REINFORCE: "增援"}
 
 
 def _mode_value(mode: Any) -> str:
@@ -72,9 +83,11 @@ def recent_occupy(events: Iterable[str], markers: Sequence[str] = RECENT_MARKERS
     return any(any(k in e for k in markers) for e in events)
 
 
-def confirm_matches(info: SendConfirm, units: Dict[str, int], pos: Sequence[int], did: int) -> Tuple[bool, str]:
+def confirm_matches(info: SendConfirm, units: Dict[str, int], pos: Sequence[int], did: int,
+                    event_type: int = _EVENT_RAID) -> Tuple[bool, str]:
     """按確認前的核對：兵力、目標、類型、出發村都要和預期一致，英雄必須是 0。回傳 (ok, 說明)。
-    units：預期派出的 {'u1': n, …}（不含英雄）；pos：預期目標 (x, y)；did：預期出發村。"""
+    units：預期派出的 {'u1': n, …}（不含英雄）；pos：預期目標 (x, y)；did：預期出發村；event_type：預期類型（預設搶奪 4；增援 5）。"""
+    name = _EVENT_NAMES.get(event_type, str(event_type))
     if not info.has_confirm:
         return False, "確認頁沒有確認鈕"
     if info.village_did != did:
@@ -85,12 +98,12 @@ def confirm_matches(info: SendConfirm, units: Dict[str, int], pos: Sequence[int]
         want = units.get(k, 0)
         if info.units.get(k) != want:
             return False, f"兵力不符：{k} 確認頁 {info.units.get(k)}、預期 {want}"
-    if info.event_type != _EVENT_RAID:
-        return False, f"類型不是搶奪（eventType={info.event_type}）"
+    if info.event_type != event_type:
+        return False, f"類型不是{name}（eventType={info.event_type}）"
     if (info.x, info.y) != (pos[0], pos[1]):
         return False, f"目標不符：確認頁 ({info.x}|{info.y})、預期 ({pos[0]}|{pos[1]})"
     if info.scout_target or info.catapult_target1 or info.catapult_target2:
-        return False, "確認頁有偵察／投石目標（搶奪不該有）"
+        return False, f"確認頁有偵察／投石目標（{name}不該有）"
     return True, "ok"
 
 
@@ -112,11 +125,23 @@ def confirm_ok(info: SendConfirm, scope: Sequence[int], *, margin: int = 30,
     return True, n, f"單程 {info.trip_s}s、返回 epoch {back}、撐過 {n}/{len(arrivals)} 波"
 
 
+def confirm_ok_reinforce(info: SendConfirm, scope: Sequence[int], *, send_delay_s: int = 45) -> Tuple[bool, int, str]:
+    """增援（兵留在綠洲、不返回）的最後核對：送出時間（頁面時間＋send_delay_s）要早於範圍內第一波。
+    之後每一波來襲本村都沒有這批兵，所以「撐過」＝scope 全部；單程只供記錄。回傳 (ok, 撐過幾波, 說明)。"""
+    if info.trip_s <= 0 or not scope:
+        return False, 0, "單程秒數或來襲範圍不合法"
+    send = (info.epoch - info.trip_s) + send_delay_s
+    arrivals = sorted(scope)
+    if send >= arrivals[0]:
+        return False, 0, "來不及：送出時第一波已到"
+    return True, len(arrivals), f"單程 {info.trip_s}s、兵留在綠洲不返回、本村撐過 {len(arrivals)}/{len(arrivals)} 波"
+
+
 # ---------------------------------------------------------------- 表單
-def _step1_body(units: Dict[str, int], pos: Sequence[int]) -> str:
+def _step1_body(units: Dict[str, int], pos: Sequence[int], event_type: int = _EVENT_RAID) -> str:
     fields: List[Tuple[str, str]] = [(f"troop[t{k[1:]}]", str(n)) for k, n in units.items()]   # u3 → t3（舊鍵 t1～t10）
     fields += [("villagename", ""), ("x", str(pos[0])), ("y", str(pos[1])),
-               ("eventType", str(_EVENT_RAID)), ("ok", "ok")]
+               ("eventType", str(event_type)), ("ok", "ok")]
     return urlencode(fields)
 
 
@@ -285,3 +310,81 @@ def send_troops(gw: Gateway, did: int, decision: HideDecision, mode: Mode, *, ma
         return res("failed", f"{tag} 送出後概況沒看到出擊，請人工確認（不重試）" + (f"；{post_err}" if post_err else ""), False)
 
     return res("skipped", "候選全部未通過，沒有派兵：" + (_short(tried[:4], 200) if tried else "沒有可試的候選"))
+
+
+# ---------------------------------------------------------------- 增援固定綠洲（v0.2.0）
+def send_reinforce(gw: Gateway, did: int, decision: HideDecision, mode: Mode, *, map_half: int,
+                   verify: Callable[[Gateway, HideCandidate], TileSafety], own_villages: Sequence[Sequence[int]],
+                   send_delay_s: int = 45) -> ExecResult:
+    """依 decision（kind＝go，chosen＝固定綠洲）把 decision.units 增援到自己占領的綠洲。off→skipped；dry 走到確認頁核對後不送出；
+    live 核對通過才送出，並重讀概況確認。不換候選、不重試（目標是固定的）。
+    own_villages：自己的村莊座標（(x, y)，目前只有家）；綠洲的佔領者村莊必須在其中，否則 failed（設定的座標不是自己的綠洲）。"""
+    m = _mode_value(mode)
+    if m == "off":
+        return ExecResult("skipped", "mode=off，不動作", 0, None)
+    n0 = gw.request_count()
+
+    def res(result: str, detail: str, verified: Optional[bool] = None) -> ExecResult:
+        return ExecResult(result, _short([detail]), gw.request_count() - n0, verified)
+
+    cand = decision.chosen
+    if not decision.act or decision.kind != "go" or cand is None:
+        return res("skipped", f"決策不是派兵（kind={decision.kind or '空'}）")
+    if not _is_int(did) or did < 1 or not _is_int(map_half) or map_half < 1:
+        return res("failed", "did 或 map_half 不合法，不送出")
+    units = _units_of(decision)
+    scope = tuple(decision.scope)
+    if units is None or not scope or not all(_is_int(a) for a in scope):
+        return res("failed", "決策的 units／scope 不合法（要有正數量的 u1～u10、不含英雄，且 scope 非空），不送出")
+    own = {(int(v[0]), int(v[1])) for v in own_villages}
+    tag = f"({cand.x}|{cand.y})"
+    try:
+        mid = _cand_map_id(cand, map_half)
+    except ValueError as e:
+        return res("failed", f"{tag} {e}")
+
+    # ① 即時驗證：已佔領、而且是自己的
+    try:
+        info = verify(gw, cand)
+    except (RuntimeError, ParseError, ValueError) as e:
+        return res("failed", f"{tag} 驗證失敗：{type(e).__name__}，不送出")
+    if not info.occupied or info.owner_village is None or tuple(info.owner_village) not in own:
+        return res("failed", f"{tag} 不是自己占領的綠洲（未佔領或佔領者不是自己的村），不送出，請檢查 hide_reinforce_x／y")
+
+    # ② 第一步：POST 派兵表單（eventType 5）→ 確認頁（還沒送出）
+    r1 = None
+    try:
+        r1 = gw.request("POST", SEND_PATH, headers=_FORM_HEADERS,
+                        data=_step1_body(units, (cand.x, cand.y), _EVENT_REINFORCE))
+        if not r1.ok:
+            return res("failed", f"{tag} 第一步 HTTP {r1.status}")
+        conf = parse_send_confirm(r1.text)
+    except (RuntimeError, ParseError) as e:
+        return res("failed", f"{tag} 第一步失敗：{type(e).__name__}：{str(e)[:60]}{_diagnose(r1, (cand.x, cand.y))}")
+    same, why = confirm_matches(conf, units, (cand.x, cand.y), did, _EVENT_REINFORCE)
+    if not same:
+        return res("failed", f"{tag} 確認頁核對不符：{why}")
+    good, n, msg = confirm_ok_reinforce(conf, scope, send_delay_s=send_delay_s)
+    if not good:
+        return res("skipped", f"{tag} {msg}")
+    if m == "dry":
+        return res("dry", f"確認頁核對通過，未送出：{tag} {msg}")
+
+    # ③ 第三步：送出（不重試）→ 以重讀概況為準
+    post_err = ""
+    try:
+        r3 = gw.request("POST", SEND_PATH, headers=_FORM_HEADERS, data=_step3_body(conf))
+        if not r3.ok:
+            post_err = f"送出回應 HTTP {r3.status}"
+    except RuntimeError as e:
+        post_err = f"送出時出錯（可能已送達）：{e}"
+    try:
+        ov = parse_overview(gw.get(OVERVIEW_PATH, raw=True))
+    except (RuntimeError, ParseError) as e:
+        return res("failed", f"{tag} 已嘗試送出，但重讀概況失敗，結果不明，請人工確認（不重試）：{type(e).__name__}"
+                   + (f"；{post_err}" if post_err else ""))
+    sent = [mv for mv in ov.movements
+            if mv.link_did == mid and any(k.startswith("out") and k != "outHero" for k in mv.kinds)]
+    if sent:
+        return res("ok", f"已送出增援 {tag} map {mid}，單程 {conf.trip_s}s；兵留在綠洲，不會自動撤回（撐過 {n}/{len(scope)} 波）", True)
+    return res("failed", f"{tag} 送出後概況沒看到增援出兵，請人工確認（不重試）" + (f"；{post_err}" if post_err else ""), False)
