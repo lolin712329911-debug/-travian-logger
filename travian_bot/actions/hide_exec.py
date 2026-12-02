@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/actions/hide_exec.py（ac-06）
-版本：v0.2.0（新增 send_reinforce／confirm_ok_reinforce：增援自己占領的固定綠洲，eventType 5，兵留在綠洲、不返回；confirm_matches 加 event_type 參數，預設仍是搶奪）｜v0.1.3（A5b；v0.1.3：POST 網址改 building?id=16&tt=2；第一步失敗診斷改抓真正的錯誤文字／轉址資訊）｜v0.1.2（近期佔領檢查改為可選，預設關閉；第一步失敗時附診斷）
+版本：v0.2.1（只改 send_reinforce 的 docstring：own_villages 現在是全部自己的村，邏輯沒變）｜v0.2.0（新增 send_reinforce／confirm_ok_reinforce：增援自己占領的固定綠洲，eventType 5，兵留在綠洲、不返回；confirm_matches 加 event_type 參數，預設仍是搶奪）｜v0.1.3（A5b；v0.1.3：POST 網址改 building?id=16&tt=2；第一步失敗診斷改抓真正的錯誤文字／轉址資訊）｜v0.1.2（近期佔領檢查改為可選，預設關閉；第一步失敗時附診斷）
 用途：send_troops(gw, did, decision, mode, *, map_half, …) → ExecResult：照 domain 的 HideDecision 派兵躲避（搶奪空綠洲）。
       兩步驟＋確認頁核對＋送出後重讀概況確認。另有純函式 confirm_matches、confirm_ok、recent_occupy（舊 hide_troops 的核對邏輯）。
 依賴：if-02（Gateway）、ps-06（parse_overview、parse_send_confirm）、cm-02（HideDecision、ExecResult）、cm-04（Mode）、
@@ -318,7 +318,7 @@ def send_reinforce(gw: Gateway, did: int, decision: HideDecision, mode: Mode, *,
                    send_delay_s: int = 45) -> ExecResult:
     """依 decision（kind＝go，chosen＝固定綠洲）把 decision.units 增援到自己占領的綠洲。off→skipped；dry 走到確認頁核對後不送出；
     live 核對通過才送出，並重讀概況確認。不換候選、不重試（目標是固定的）。
-    own_villages：自己的村莊座標（(x, y)，目前只有家）；綠洲的佔領者村莊必須在其中，否則 failed（設定的座標不是自己的綠洲）。"""
+    own_villages：自己所有村莊的座標（(x, y)；hide.py v0.5 起由側欄村莊列表取得，讀不到時只有家）；綠洲的佔領者村莊必須在其中，否則 failed（設定的座標不是自己的綠洲）。"""
     m = _mode_value(mode)
     if m == "off":
         return ExecResult("skipped", "mode=off，不動作", 0, None)
