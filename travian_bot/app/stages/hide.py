@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/stages/hide.py（ap-15）
-版本：v0.3（集結點要等級 ≥ 1 才算有，施工中的 L0 不算；判斷改用 _util.has_rally_point，與 hero 共用）｜v0.2（沒有集結點就不讀概況、不派兵：回 ok＋寫一列 Actions「躲兵」result＝skipped、說明「沒集結點」，不再每輪 failed／紅叉）｜v0.1（A6a2b）
+版本：v0.4（新增 Config hide_strategy＝reinforce：來襲時把兵增援到自己占領的固定綠洲 hide_reinforce_x／y，兵留在那邊、不返回；預設 raid＝舊行為不變）｜v0.3（集結點要等級 ≥ 1 才算有，施工中的 L0 不算；判斷改用 _util.has_rally_point，與 hero 共用）｜v0.2（沒有集結點就不讀概況、不派兵：回 ok＋寫一列 Actions「躲兵」result＝skipped、說明「沒集結點」，不再每輪 failed／紅叉）｜v0.1（A6a2b）
 用途：躲兵 stage：有來襲時讀集結點概況 → domain.hide_plan 算候選 → domain.hide_decide 決策 → actions.hide_exec 派兵躲避
       （搶奪空綠洲）→ 寫一列 Actions（動作「躲兵」）。逐村；綠洲清單與家座標取自該村的 HideContext。
 依賴：ap-02、ap-03、ap-20、dm-07、dm-08、ac-06、ac-07、ps-06、if-02、cm-01、cm-02、cm-04、cm-09、cm-11
@@ -25,12 +25,15 @@ travian_bot/app/stages/hide.py（ap-15）
      （v0.3）要求等級 ≥ 1：集結點重建到一半（L0）也算沒有，否則會去讀概況頁而 ParseError('rally')；
 
      dorf2 取自 rc.get_page（observe 已抓過，不多一個請求）；讀不到 dorf2 就照舊流程去讀概況。
-Config：hide_min_attack（預設 20，嚴格大於）、hide_wait_max_s（預設 180；0＝不等）。send_troops 的 max_confirm／max_checks／margin／send_delay_s
+  9. （v0.4）hide_strategy＝reinforce：不走 hide_plan.plan 的空綠洲候選，改用 hide_plan.plan_reinforce 的單一固定目標，decide 的 min_attack 傳 None
+     （不套用 hide_min_attack；1 隻兵也會送），派兵走 hide_exec.send_reinforce（eventType 5）。目標座標沒填 → 寫 skipped 一列（不退回搶奪）。
+     兵留在綠洲，**不自動撤回**（要手動；自動撤回待 D1 parse_troops_away）。歸來窗口等待照舊（自己出擊歸來的兵也可以再增援過去）。
+Config：hide_strategy（raid／reinforce，預設 raid）、hide_reinforce_x／y（增援目標，可為負）、hide_min_attack（預設 20，嚴格大於；增援不用）、hide_wait_max_s（預設 180；0＝不等）。send_troops 的 max_confirm／max_checks／margin／send_delay_s
   不開 Config 鍵，用函式預設（4／12／30／45）。
 """
 from typing import List, Optional, Tuple
 
-from ...actions.hide_exec import OVERVIEW_PATH, send_troops
+from ...actions.hide_exec import OVERVIEW_PATH, send_reinforce, send_troops
 from ...actions.oasis_exec import verify_oasis
 from ...common.decisions import ExecResult
 from ...common.models import StageResult, VillageContext, VillageSnapshot
@@ -39,7 +42,7 @@ from ...common.parsed import RallyOverview
 from ...common.schema import ParseError
 from ...domain.hide_decide import (HideCfg, ReturnWindow, attack_total, decide, hostile_arrivals, return_windows,
                                    sendable_units)
-from ...domain.hide_plan import plan, unit_attacks, unit_speeds
+from ...domain.hide_plan import plan, plan_reinforce, slowest_speed, unit_attacks, unit_speeds
 from ...infra.gateway import GatewayError
 from ...parsers.rally import parse_overview
 from ..run_context import RunContext
@@ -76,6 +79,23 @@ def _evaluate(rc: RunContext, ctx, ov: RallyOverview, cfg: HideCfg):
     return units, cands, decide(ov, cands, units, cfg)
 
 
+def _evaluate_reinforce(rc: RunContext, ctx, ov: RallyOverview, cfg: HideCfg, target: Tuple[int, int]):
+    """v0.4：增援固定綠洲。候選只有目標一個（plan_reinforce），cfg.min_attack 由呼叫端設 None。"""
+    units = sendable_units(ov)
+    speed = slowest_speed(ctx.tribe, units)
+    cands = [] if speed is None else [plan_reinforce(ctx, target, speed * rc.profile.speed, ov.server_ts,
+                                                      hostile_arrivals(ov), map_half=rc.profile.map_half)]
+    return units, cands, decide(ov, cands, units, cfg)
+
+
+def _reinforce_target(rc: RunContext) -> Optional[Tuple[int, int]]:
+    """hide_strategy＝reinforce 的目標座標；兩個都是整數才算有（座標可為負）。"""
+    x, y = rc.cfg.get("hide_reinforce_x"), rc.cfg.get("hide_reinforce_y")
+    if all(isinstance(v, int) and not isinstance(v, bool) for v in (x, y)):
+        return x, y
+    return None
+
+
 def _fmt_window(w: ReturnWindow, now: int) -> str:
     return f"歸來 {w.return_ts - now}秒後（攻{w.attack}）→下一波 {w.next_attack_ts - now}秒後（空檔 {w.gap_s}秒）"
 
@@ -87,8 +107,9 @@ def _pairs(items) -> str:
 def run(rc: RunContext, vc: VillageContext, snap: VillageSnapshot, mode: Mode) -> StageResult:
     gw = rc.gateway
     ctx = U.hide_context_of(rc, vc)
+    reinforce = rc.cfg.get("hide_strategy") == "reinforce"
     cfg = HideCfg(speeds=unit_speeds(ctx.tribe), attacks=unit_attacks(ctx.tribe),
-                  min_attack=_int(rc.cfg.get("hide_min_attack"), 20))
+                  min_attack=None if reinforce else _int(rc.cfg.get("hide_min_attack"), 20))
     wait_max = _int(rc.cfg.get("hide_wait_max_s"), 180)
     map_half = rc.profile.map_half
 
@@ -96,6 +117,15 @@ def run(rc: RunContext, vc: VillageContext, snap: VillageSnapshot, mode: Mode) -
         row = U.make_row(rc, vc.did, U.ACTION_HIDE, mode, "skipped",
                          f"沒集結點（39 號位是空地，或集結點還在施工、等級 0；無法躲兵）｜來襲 dorf1={snap.incoming_attacks}")
         return StageResult(status="ok", actions=[row], note="沒集結點")
+
+    target = _reinforce_target(rc) if reinforce else None
+    if reinforce and target is None:                     # v0.4：選了增援但沒填目標座標：不讀概況、不派兵，也不退回搶奪
+        row = U.make_row(rc, vc.did, U.ACTION_HIDE, mode, "skipped",
+                         f"hide_strategy＝reinforce 但 hide_reinforce_x／y 沒填，不躲兵｜來襲 dorf1={snap.incoming_attacks}")
+        return StageResult(status="ok", actions=[row], note="增援目標未設定")
+
+    def evaluate(ov_):
+        return _evaluate_reinforce(rc, ctx, ov_, cfg, target) if reinforce else _evaluate(rc, ctx, ov_, cfg)
 
     try:
         ov, t_load = _read(rc)
@@ -106,7 +136,7 @@ def run(rc: RunContext, vc: VillageContext, snap: VillageSnapshot, mode: Mode) -
     if ov.incoming_attacks == 0 and not hostile_arrivals(ov):
         return StageResult(status="skipped", note="概況沒有來襲")
 
-    units, cands, dec = _evaluate(rc, ctx, ov, cfg)
+    units, cands, dec = evaluate(ov)
     wins = return_windows(ov, cfg.attacks)
     first_now = ov.server_ts
     notes: List[str] = []
@@ -124,7 +154,7 @@ def run(rc: RunContext, vc: VillageContext, snap: VillageSnapshot, mode: Mode) -
                 rc.io.notify(f"躲兵：等待歸來後重讀概況失敗（不影響建城）: {e!r}")
                 row = U.make_row(rc, vc.did, U.ACTION_HIDE, mode, "failed", f"等待 {waited}s 後重讀概況失敗｜{e!r}")
                 return StageResult(status="failed", actions=[row], note=f"重讀概況失敗：{type(e).__name__}")
-            units, cands, dec = _evaluate(rc, ctx, ov, cfg)
+            units, cands, dec = evaluate(ov)
         else:
             notes.append(f"有歸來窗口但沒等：等待 {wait:.0f}s（上限 {wait_max}s）、{'空檔夠' if enough else '空檔不夠'}")
 
@@ -132,7 +162,11 @@ def run(rc: RunContext, vc: VillageContext, snap: VillageSnapshot, mode: Mode) -
     if dec.act:
         def verify(g, c):
             return verify_oasis(g, c, map_half=map_half, locale=rc.profile.locale)
-        res = send_troops(gw, vc.did, dec, mode, map_half=map_half, verify=verify)
+        if reinforce:
+            res = send_reinforce(gw, vc.did, dec, mode, map_half=map_half, verify=verify,
+                                 own_villages=[(ctx.home_x, ctx.home_y)])
+        else:
+            res = send_troops(gw, vc.did, dec, mode, map_half=map_half, verify=verify)
 
     if res is not None:
         result = "dry" if (mode is Mode.DRY and res.result == "ok") else res.result
@@ -140,7 +174,7 @@ def run(rc: RunContext, vc: VillageContext, snap: VillageSnapshot, mode: Mode) -
         result = "deferred" if dec.kind == "wait" else "skipped"
 
     leads = ",".join(f"{(a - first_now) / 60:.1f}" for a in hostile_arrivals(ov))
-    parts = [f"{dec.kind}:{dec.code}｜{dec.reason}"]
+    parts = (["增援"] if reinforce else []) + [f"{dec.kind}:{dec.code}｜{dec.reason}"]
     if res is not None:
         parts.append(f"結果={res.detail}")
     parts.append(f"來襲 dorf1={snap.incoming_attacks}/概況={ov.incoming_attacks}｜提前(分)={leads}")
@@ -162,7 +196,8 @@ def run(rc: RunContext, vc: VillageContext, snap: VillageSnapshot, mode: Mode) -
         sent = {k for k, _n in dec.units}
         if ov.units_home is not None:
             updates = {"units_home": {k: n for k, n in ov.units_home.items() if k not in sent}}
-        rc.io.notify(f"躲兵：已派 {_pairs(dec.units)} 到 ({dec.chosen.x}|{dec.chosen.y})")
+        rc.io.notify(f"躲兵：已派 {_pairs(dec.units)} 到 ({dec.chosen.x}|{dec.chosen.y})"
+                     + ("（增援，兵留在綠洲，不會自動撤回）" if reinforce else ""))
     elif res is not None and res.result == "failed":
         rc.io.notify(f"躲兵失敗（不重試，請人工確認）: {res.detail}")
     failed = res is not None and res.result == "failed"
