@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/stages/hide.py（ap-15）
-版本：v0.4（新增 Config hide_strategy＝reinforce：來襲時把兵增援到自己占領的固定綠洲 hide_reinforce_x／y，兵留在那邊、不返回；預設 raid＝舊行為不變）｜v0.3（集結點要等級 ≥ 1 才算有，施工中的 L0 不算；判斷改用 _util.has_rally_point，與 hero 共用）｜v0.2（沒有集結點就不讀概況、不派兵：回 ok＋寫一列 Actions「躲兵」result＝skipped、說明「沒集結點」，不再每輪 failed／紅叉）｜v0.1（A6a2b）
+版本：v0.5（增援的所有權核對改用「自己所有村莊」：從讀到的集結點概況頁側欄村莊列表取座標〔parsers/village_list.own_coords，一定含家〕，多村也能用；說明欄加「自己的村=N」）｜v0.4（新增 Config hide_strategy＝reinforce：來襲時把兵增援到自己占領的固定綠洲 hide_reinforce_x／y，兵留在那邊、不返回；預設 raid＝舊行為不變）｜v0.3（集結點要等級 ≥ 1 才算有，施工中的 L0 不算；判斷改用 _util.has_rally_point，與 hero 共用）｜v0.2（沒有集結點就不讀概況、不派兵：回 ok＋寫一列 Actions「躲兵」result＝skipped、說明「沒集結點」，不再每輪 failed／紅叉）｜v0.1（A6a2b）
 用途：躲兵 stage：有來襲時讀集結點概況 → domain.hide_plan 算候選 → domain.hide_decide 決策 → actions.hide_exec 派兵躲避
       （搶奪空綠洲）→ 寫一列 Actions（動作「躲兵」）。逐村；綠洲清單與家座標取自該村的 HideContext。
 依賴：ap-02、ap-03、ap-20、dm-07、dm-08、ac-06、ac-07、ps-06、if-02、cm-01、cm-02、cm-04、cm-09、cm-11
@@ -45,6 +45,7 @@ from ...domain.hide_decide import (HideCfg, ReturnWindow, attack_total, decide, 
 from ...domain.hide_plan import plan, plan_reinforce, slowest_speed, unit_attacks, unit_speeds
 from ...infra.gateway import GatewayError
 from ...parsers.rally import parse_overview
+from ...parsers.village_list import own_coords
 from ..run_context import RunContext
 from ..stage_base import Stage
 from . import _util as U
@@ -66,10 +67,20 @@ def _int(v, default: int) -> int:
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else default
 
 
-def _read(rc: RunContext) -> Tuple[RallyOverview, float]:
+def _html_of(raw) -> Optional[str]:
+    """gw.get(raw=True) 的回傳取 HTML 字串：本身是 str 就用，否則試 .text；都不是回 None。"""
+    if isinstance(raw, str):
+        return raw
+    text = getattr(raw, "text", None)
+    return text if isinstance(text, str) else None
+
+
+def _read(rc: RunContext) -> Tuple[RallyOverview, float, Optional[str]]:
+    """讀集結點概況。第三個回傳值是同一頁的 HTML（側欄有自己所有村莊的列表，v0.5 用來做增援的所有權核對；拿不到＝None）。"""
     gw = rc.gateway
-    ov = parse_overview(gw.get(OVERVIEW_PATH, raw=True))
-    return ov, gw.elapsed()
+    raw = gw.get(OVERVIEW_PATH, raw=True)
+    ov = parse_overview(raw)
+    return ov, gw.elapsed(), _html_of(raw)
 
 
 def _evaluate(rc: RunContext, ctx, ov: RallyOverview, cfg: HideCfg):
@@ -128,7 +139,7 @@ def run(rc: RunContext, vc: VillageContext, snap: VillageSnapshot, mode: Mode) -
         return _evaluate_reinforce(rc, ctx, ov_, cfg, target) if reinforce else _evaluate(rc, ctx, ov_, cfg)
 
     try:
-        ov, t_load = _read(rc)
+        ov, t_load, page = _read(rc)
     except (GatewayError, ParseError) as e:
         rc.io.notify(f"躲兵：讀集結點概況失敗，本輪不躲兵（不影響建城）: {e!r}")
         row = U.make_row(rc, vc.did, U.ACTION_HIDE, mode, "failed", f"讀集結點概況失敗｜{e!r}")
@@ -149,7 +160,7 @@ def run(rc: RunContext, vc: VillageContext, snap: VillageSnapshot, mode: Mode) -
             rc.io.sleep(wait)
             waited = round(wait)
             try:
-                ov, t_load = _read(rc)
+                ov, t_load, page = _read(rc)
             except (GatewayError, ParseError) as e:
                 rc.io.notify(f"躲兵：等待歸來後重讀概況失敗（不影響建城）: {e!r}")
                 row = U.make_row(rc, vc.did, U.ACTION_HIDE, mode, "failed", f"等待 {waited}s 後重讀概況失敗｜{e!r}")
@@ -158,13 +169,13 @@ def run(rc: RunContext, vc: VillageContext, snap: VillageSnapshot, mode: Mode) -
         else:
             notes.append(f"有歸來窗口但沒等：等待 {wait:.0f}s（上限 {wait_max}s）、{'空檔夠' if enough else '空檔不夠'}")
 
+    own = own_coords(page, (ctx.home_x, ctx.home_y))      # v0.5：自己所有村莊的座標（讀不到列表＝只有家）
     res: Optional[ExecResult] = None
     if dec.act:
         def verify(g, c):
             return verify_oasis(g, c, map_half=map_half, locale=rc.profile.locale)
         if reinforce:
-            res = send_reinforce(gw, vc.did, dec, mode, map_half=map_half, verify=verify,
-                                 own_villages=[(ctx.home_x, ctx.home_y)])
+            res = send_reinforce(gw, vc.did, dec, mode, map_half=map_half, verify=verify, own_villages=own)
         else:
             res = send_troops(gw, vc.did, dec, mode, map_half=map_half, verify=verify)
 
@@ -180,6 +191,8 @@ def run(rc: RunContext, vc: VillageContext, snap: VillageSnapshot, mode: Mode) -
     parts.append(f"來襲 dorf1={snap.incoming_attacks}/概況={ov.incoming_attacks}｜提前(分)={leads}")
     parts.append(f"在家={units or '無'}｜攻擊力={attack_total(units, cfg.attacks)}（門檻>{cfg.min_attack}）")
     parts.append(f"綠洲={len(ctx.oases)}")
+    if reinforce:
+        parts.append(f"自己的村={len(own)}")
     if dec.act:
         parts.append(f"派出={_pairs(dec.units)}｜撐過{len(dec.scope)}波{'（一趟）' if dec.full else '（需第二趟）'}")
     if cands:
