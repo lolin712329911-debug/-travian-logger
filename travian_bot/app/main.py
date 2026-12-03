@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/main.py（ap-01）
-版本：v0.1.1（A6b：merge_settings 例外改為 hold＋通知；hard 啟動檢查 hold 也通知）
+版本：v0.2（B1：輪首閘門 run_lock_gate；_build_contexts 回 (vcs, multi)）｜v0.1.1（A6b：merge_settings 例外改為 hold＋通知；hard 啟動檢查 hold 也通知）
 用途：GitHub Actions 入口（`python -m travian_bot.app.main`）。
       讀 Secrets→開 Sheet 讀 Config→建 Session／Gateway／RunContext→確認登入→讀村莊清單→
       啟動檢查（verify_against_page；hard＝本輪 hold）→merge_settings→orchestrator.run→存 session。
@@ -36,7 +36,7 @@ from ..infra.session import Session, SessionLost
 from ..infra.store import config_repo, gsheets, village_repo
 from ..parsers.village import parse_page_facts
 from ..parsers.village_list import parse_village_list
-from . import orchestrator
+from . import orchestrator, village_cycle
 from .run_context import RunContext, real_io
 
 STATE_PATH = Path("travian_session.json")
@@ -72,10 +72,11 @@ def _fetch_dorf1(rc: RunContext) -> str:
 def _build_contexts(cfg: Dict[str, Any], sh: Any, refs: Any) -> Any:
     """merge_settings 的包裝：不合法（main_did 不在頁面清單、無法選村、Villages 列尚未支援等）＝本輪 hold。
 
-    成功回 list[VillageContext]；失敗 _say＋notify 後回 None（呼叫端 return 1）。
+    成功回 (list[VillageContext], multi)；multi＝Villages 有列（多村模式）。失敗 _say＋notify 後回 None（呼叫端 return 1）。
     """
     try:
-        return config_schema.merge_settings(cfg, village_repo.load_villages(sh), refs)
+        villages = village_repo.load_villages(sh)
+        return config_schema.merge_settings(cfg, villages, refs), bool(villages)
     except (ValidationError, NotImplementedError) as exc:
         msg = f"村莊設定合併失敗，本輪 hold（{type(exc).__name__}）：{exc}"
         _say("ERROR", msg)
@@ -167,11 +168,24 @@ def main() -> int:
                 notify(msg)
                 return 1
 
-            vcs = _build_contexts(cfg, sh, refs)
-            if vcs is None:
+            built = _build_contexts(cfg, sh, refs)
+            if built is None:
+                return 1
+            vcs, multi = built
+            try:
+                hold = village_cycle.run_lock_gate(rc, refs, vcs, multi=multi)
+            except SessionLost as exc:
+                alive = False
+                return _session_lost(rc, f"輪首閘門時登入狀態失效：{exc}")
+            except Exception as exc:  # noqa: BLE001
+                msg = f"輪首閘門失敗，本輪 hold（{type(exc).__name__}）：{exc}"
+                _say("ERROR", msg)
+                notify(msg)
+                return 1
+            if hold is not None:
                 return 1
             try:
-                report = orchestrator.run(rc, refs, vcs)
+                report = orchestrator.run(rc, refs, vcs, lock_gated=True)
             except SessionLost as exc:
                 alive = False
                 return _session_lost(rc, f"執行中登入狀態失效：{exc}")
