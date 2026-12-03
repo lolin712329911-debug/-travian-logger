@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/village_cycle.py（ap-07）
-版本：v0.1.2（GA 修正：record_main 要 UTC 字串，改傳 serialize.to_utc_str(rc.io.now())；v0.1.1：動作名稱改用 constants.ACTION_VILLAGE_SKIP）
+版本：v0.2.1（修正：輪首閘門 hold 在 main_did 未填時也寫 Actions——log_event 加 did 備援參數，閘門傳頁面上目前村）｜v0.2（B1：實際切村；換村清 rc.pages＋頁面屬於該村的不變量；新增 run_lock_gate 帳號級輪首閘門，run_village_cycle 可用 lock_check=False 略過逐村鎖）｜v0.1.2（GA 修正：record_main 要 UTC 字串，改傳 serialize.to_utc_str(rc.io.now())；v0.1.1：動作名稱改用 constants.ACTION_VILLAGE_SKIP）
 用途：單一村莊一輪的流程：核對目前村莊→village_lock→observe→依 registry 順序跑村級 stage。
       寫入類 stage 執行前再核對一次目前村莊；不符則該村剩餘寫入 stage 全記 skipped、不 disable()。
 依賴：ap-02、ap-03、ap-04、ap-05、dm-09、ac-01、cm-01、cm-03、cm-04、cm-10、if-01、if-05。
@@ -13,21 +13,24 @@ travian_bot/app/village_cycle.py（ap-07）
 行為
   run_village_cycle(rc, vc)→VillageRun（含最後的快照，orchestrator 要給帳號級 stage 用）；
   run_village(rc, vc)→list[StageResult]（卡片簽名，薄包裝）。
-  ①switch_to（單村＝無操作）②assert_active（進村一次；不符＝村莊跳過）
-  ③decide_lock：skip＝寫一列「村莊跳過」、不 disable()；record＝record_main 後寫 Config（set_keys）
+  ①assert_active（進村一次）；不符就 switch_to 切過去，再 assert_active 一次，仍不符＝村莊跳過
+    （B1：已在目標村時只有 1 次 GET，與舊流程相同）
+  ②rc.bind_pages(did)：換村清空 rc.pages；assert_pages_belong：快取的 dorf1 必須屬於這一村（不符丟 PageMismatch）
+  ③decide_lock（lock_check＝True 才做，預設 True＝舊行為）：skip＝寫一列「村莊跳過」、不 disable()；
+    record＝record_main 後寫 Config（set_keys）。orchestrator 已做輪首閘門（run_lock_gate）時傳 lock_check=False。
   ④observe_village；observe_player＋write_player_state（best-effort，SessionLost 例外）
   ⑤每個村級 stage：mode_key 為 None（build）或 mode 為 dry／live 者先 assert_active；
     stage 的 snapshot_updates 套回快照（失敗只 rc.warn，不丟掉 stage 的結果）。
   ①～④ 的例外（ParseError／GatewayError／SessionLost／lock 寫入失敗）不吞，往上丟（orchestrator 做村級隔離）。
 """
 from dataclasses import dataclass, field, fields, replace
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from ..actions import village_switch
 from ..common import serialize
 from ..common.constants import ACTION_VILLAGE_SKIP   # "村莊跳過"（cm-03，C5／C8）
 from ..common.modes import Mode
-from ..common.models import ActionRow, StageResult, VillageContext, VillageLock, VillageSnapshot
+from ..common.models import ActionRow, StageResult, VillageContext, VillageLock, VillageRef, VillageSnapshot
 from ..domain import village_lock
 from ..infra.session import SessionLost
 from ..infra.store import config_repo
@@ -35,7 +38,7 @@ from . import observe, registry
 from .run_context import RunContext
 from .stage_base import run_stage, stage_mode
 
-__all__ = ["VillageRun", "run_village", "run_village_cycle", "apply_updates", "log_line", "log_event"]
+__all__ = ["VillageRun", "run_village", "run_village_cycle", "run_lock_gate", "apply_updates", "log_line", "log_event"]
 
 _FROZEN_KEYS = ("did",)
 
@@ -54,9 +57,11 @@ def log_line(rc: RunContext, level: str, stage: str, did: Optional[int], msg: st
     print(f"{serialize.to_utc_str(rc.io.now())} {level} {stage} {did if did else '-'} {serialize.redact(msg)}")
 
 
-def log_event(rc: RunContext, vc: Optional[VillageContext], action: str, result: str, detail: str) -> None:
-    """寫一列 Actions（best-effort；失敗只 rc.warn）。did 沒有就不寫。"""
-    did = vc.did if vc is not None else rc.cfg.get("main_did")
+def log_event(rc: RunContext, vc: Optional[VillageContext], action: str, result: str, detail: str, *,
+              did: Optional[int] = None) -> None:
+    """寫一列 Actions（best-effort；失敗只 rc.warn）。did 沒有就不寫。
+    did 的取法：vc 有就用 vc.did；否則用呼叫端給的 did；再否則用 Config 的 main_did。"""
+    did = vc.did if vc is not None else (did or rc.cfg.get("main_did"))
     if not did:
         rc.warn("沒有 did，略過寫 Actions")
         return
@@ -130,25 +135,73 @@ def _record_player(rc: RunContext, vc: VillageContext, snap: VillageSnapshot) ->
     observe.write_player_state(rc, vc, info, snap, vc.build_settings.queue_slots)
 
 
-def run_village_cycle(rc: RunContext, vc: VillageContext, *,
-                      record_lock: Callable[[RunContext, VillageLock], None] = _record_lock) -> VillageRun:
+def run_lock_gate(rc: RunContext, refs: Sequence[VillageRef], vcs: Sequence[VillageContext], *, multi: bool,
+                  record_lock: Callable[[RunContext, VillageLock], None] = _record_lock) -> Optional[str]:
+    """B1 帳號級輪首閘門（2.8.2）。通過回 None；hold 回原因（已 log＋寫 Actions＋通知，不呼叫 disable()）。
+    單村第一次執行要記錄 main_did 時，先 assert_active 確認目前村真的是要記錄的那一村（與舊流程相同的保護）。
+    GatewayError／SessionLost／寫 Config 失敗不吞，往上丟（呼叫端處理）。"""
     gw = rc.gateway
     map_half = rc.profile.map_half
-    village_switch.switch_to(gw, vc.did)
-    if not village_switch.assert_active(gw, vc.did, map_half=map_half):
-        return _skipped(rc, vc, f"目前村莊不是 {vc.did}")
-
+    page_dids = [r.did for r in refs]
     lock = _lock_from_cfg(rc.cfg)
-    decision = village_lock.decide_lock(lock, vc.did)
-    if decision.kind == "skip":
-        return _skipped(rc, vc, decision.reason)
+    single_did = vcs[0].did if (not multi and vcs) else None
+    decision = village_lock.decide_gate(lock, page_dids, multi=multi, single_did=single_did)
+
+    # hold 的 Actions 列要帶一個 did：main_did 未填時 Config 沒有可用的，改用頁面上目前選中的村（沒有就第一個）
+    page_did = next((r.did for r in refs if r.active), page_dids[0] if page_dids else None)
+
+    def _hold(reason: str) -> str:
+        msg = f"輪首閘門 hold：{reason}"
+        log_line(rc, "ERROR", "village_lock", None, msg)
+        log_event(rc, None, ACTION_VILLAGE_SKIP, "skipped", msg, did=rc.cfg.get("main_did") or page_did)
+        rc.io.notify(msg)
+        return reason
+
+    if decision.kind == "hold":
+        return _hold(decision.reason)
     if decision.record:
-        new_lock = village_lock.record_main(vc.did, serialize.to_utc_str(rc.io.now()),
-                                            existing=lock if lock.main_did else None)
+        if not village_switch.assert_active(gw, decision.record_did, map_half=map_half):
+            return _hold(f"記錄 main_did 前，目前村莊不是 {decision.record_did}")
+        new_lock = village_lock.record_main(decision.record_did, serialize.to_utc_str(rc.io.now()), existing=None)
         record_lock(rc, new_lock)
-        log_line(rc, "INFO", "village_lock", vc.did, "第一次執行，已記錄 main_did")
+        log_line(rc, "INFO", "village_lock", decision.record_did, "第一次執行，已記錄 main_did")
+    elif decision.fill_utc:
+        stamp = serialize.to_utc_str(rc.io.now())
+        config_repo.set_keys(rc.sh, {"main_did_set_utc": stamp})     # 只補時間，不動 main_did
+        rc.cfg["main_did_set_utc"] = stamp
+        log_line(rc, "INFO", "village_lock", rc.cfg.get("main_did"), "main_did_set_utc 空白，已補上")
+    warn = village_lock.hero_warning(rc.cfg.get("hero_did"), page_dids)
+    if warn:
+        rc.warn(warn)
+        log_line(rc, "WARN", "village_lock", None, warn)
+    return None
+
+
+def run_village_cycle(rc: RunContext, vc: VillageContext, *,
+                      record_lock: Callable[[RunContext, VillageLock], None] = _record_lock,
+                      lock_check: bool = True) -> VillageRun:
+    gw = rc.gateway
+    map_half = rc.profile.map_half
+    if not village_switch.assert_active(gw, vc.did, map_half=map_half):
+        village_switch.switch_to(gw, vc.did, map_half=map_half)       # B1：實際切村（newdid）
+        if not village_switch.assert_active(gw, vc.did, map_half=map_half):
+            return _skipped(rc, vc, f"目前村莊不是 {vc.did}")
+    rc.bind_pages(vc.did, map_half)                                    # 換村清 rc.pages
+    rc.assert_pages_belong(vc.did, map_half)                           # 不變量：快取頁面屬於這一村
+
+    if lock_check:
+        lock = _lock_from_cfg(rc.cfg)
+        decision = village_lock.decide_lock(lock, vc.did)
+        if decision.kind == "skip":
+            return _skipped(rc, vc, decision.reason)
+        if decision.record:
+            new_lock = village_lock.record_main(vc.did, serialize.to_utc_str(rc.io.now()),
+                                                existing=lock if lock.main_did else None)
+            record_lock(rc, new_lock)
+            log_line(rc, "INFO", "village_lock", vc.did, "第一次執行，已記錄 main_did")
 
     snap = observe.observe_village(rc, vc)
+    rc.assert_pages_belong(vc.did, map_half)                           # observe 若重抓 dorf1，確認仍是這一村
     _record_player(rc, vc, snap)
 
     results: List[StageResult] = []
