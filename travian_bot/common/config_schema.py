@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/common/config_schema.py（cm-08）
-版本：v0.1.3（新增躲兵策略鍵 hide_strategy／hide_reinforce_x／hide_reinforce_y）｜v0.1.2（12.4：hero_focus_min_hours 預設 1.0→0.25；market_mode／troop_mode 說明標「尚未實作」）｜v0.1.1（A6a2：focus_mode 改 mode 鍵）｜v0.1（A1b）
+版本：v0.1.4（B1：登記 hero_did；lock_incomplete 由 error 放寬為只在「有時間沒有 main_did」時才 error，只填 main_did 改 warn lock_autofill）｜v0.1.3（新增躲兵策略鍵 hide_strategy／hide_reinforce_x／hide_reinforce_y）｜v0.1.2（12.4：hero_focus_min_hours 預設 1.0→0.25；market_mode／troop_mode 說明標「尚未實作」）｜v0.1.1（A6a2：focus_mode 改 mode 鍵）｜v0.1（A1b）
 用途：Config 分頁的鍵登記（型別、預設、允許值、範圍、說明）、讀入時的型別轉換與驗證、
       由 Config 組出 ServerProfile（C11）與單村的 VillageContext（C9）。純函式，不讀環境變數、不開 Sheet。
 依賴：cm-01（models）、cm-04（modes）、cm-06（tribe_data）、cm-10（serialize）、cm-11（schema）、
@@ -33,7 +33,7 @@ travian_bot/common/config_schema.py（cm-08）
      舊 is_capital 空白會變 TRUE（疑似 bug），新版空白＝FALSE。
   6. 安靜時段（舊 QUIET_UTC）不保留，沒有對應鍵。
   7. is_capital 暫放帳號級（單村），單村模式以 Config 為準（頁面目前讀不出首都）；多村時由 Villages 列取代（B2）。
-  8. tribe 讀入接受已登記的別名（高盧→gaul，§6.1 讀入可寬鬆）；main_did 與 main_did_set_utc 要同時有或同時空；
+  8. tribe 讀入接受已登記的別名（高盧→gaul，§6.1 讀入可寬鬆）；有 main_did_set_utc 必須有 main_did（只填 main_did 由 bot 補時間）；
      schema_version 比本程式新就拒絕讀取（error）。
 
 問題嚴重度：error＝不能安全使用（必填缺值、strict 鍵不合法值設 None、enabled 看不懂、種族未知、超過資源田上限、
@@ -104,6 +104,7 @@ KEYS: Tuple[KeySpec, ...] = (
     _k("server_locale", "str", "zh-TW", "介面語系（與頁面 <html lang> 不符時啟動警告）", max_len=20, strict=True),
     _k("main_did", "int", None, "主村 did（第一次執行自動記錄；之後只讀）", min=1, nullable=True),
     _k("main_did_set_utc", "utc", None, "main_did 記錄時間（自動）", nullable=True),
+    _k("hero_did", "int", None, "英雄所在村 did（多村才需要；單村留空＝唯一的村；英雄搬家要手動改）", min=1, nullable=True),
     # ---- 建城 ----
     _k("is_capital", "bool", False, "首都才填 TRUE（單村；多村改在 Villages）"),
     _k("target_level", "int", 10, "資源田升到幾級（沒設 build_order 時使用；非首都上限 10）", min=1),
@@ -295,9 +296,13 @@ def normalize_cfg(raw: Mapping[str, Any]) -> Tuple[Dict[str, Any], List[CfgProbl
         elif tribe != DEFAULT_TRIBE:
             problems.append(CfgProblem("tribe", "warn", "unverified_tribe",
                                        "非預設種族，資料尚未用遊戲樣本核對"))
-    if (cfg["main_did"] is None) != (cfg["main_did_set_utc"] is None):
+    # v0.1.4（B1）：只填 main_did 時 main_did_set_utc 由 bot 補上（warn）；只有時間沒有 main_did 仍是 error
+    if cfg["main_did"] is None and cfg["main_did_set_utc"] is not None:
         problems.append(CfgProblem("main_did_set_utc", "error", "lock_incomplete",
-                                   "main_did 與 main_did_set_utc 要同時有或同時空"))
+                                   "有 main_did_set_utc 卻沒有 main_did"))
+    elif cfg["main_did"] is not None and cfg["main_did_set_utc"] is None:
+        problems.append(CfgProblem("main_did_set_utc", "warn", "lock_autofill",
+                                   "只有 main_did，main_did_set_utc 將由 bot 補上"))
     if cfg["schema_version"] > SCHEMA_VERSION:
         problems.append(CfgProblem("schema_version", "error", "schema_too_new", "Config 版本比本程式新，拒絕讀取"))
     cap = game_rules.resource_field_cap(bool(cfg["is_capital"]))
