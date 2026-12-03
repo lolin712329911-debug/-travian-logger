@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/parsers/village.py（ps-01）
-版本：v0.1.1（GA-fix1：加 dorf1_fields_lack_cost，給 gateway raw_if 用）｜v0.1（A2a-2a）
+版本：v0.1.2（B1：_own_villages 改共用 village_list.own_villages，兩個 parser 的群組展開一致）｜v0.1.1（GA-fix1：加 dorf1_fields_lack_cost，給 gateway raw_if 用）｜v0.1（A2a-2a）
 用途：dorf1（資源田頁）與 dorf2（村莊中心）的解析，以及每頁都有的頁面事實（PageFacts，D-18）。
       純函式：HTML 進、資料出，不碰網路、不碰 Sheet。
 依賴：cm-09（parsed）、cm-03（constants，BIDI）、cm-11（schema，ParseError）。
@@ -54,6 +54,7 @@ from ..common.parsed import (
     BuildingSlot, Dorf1, Dorf2, PageFacts, PageVillage, QueueItem, ResField,
 )
 from ..common.schema import ParseError
+from .village_list import own_villages as _shared_own_villages
 
 __all__ = ["parse_dorf1", "parse_movements", "parse_dorf2", "parse_dorf2_slots", "parse_page_facts",
            "dorf1_fields_lack_cost"]
@@ -107,23 +108,8 @@ def _attr_int(el: Any, name: str) -> Optional[int]:
 
 
 def _own_villages(data: Optional[dict]) -> Optional[List[dict]]:
-    """viewData.ownPlayer.villageList 攤平成村莊 dict 的 list（清單裡的村莊群組 villages 會展開）；結構不對回 None。"""
-    own = data.get("ownPlayer") if data else None
-    raw = own.get("villageList") if isinstance(own, dict) else None
-    if not isinstance(raw, list):
-        return None
-    out: List[dict] = []
-    for it in raw:
-        if not isinstance(it, dict):
-            return None
-        if isinstance(it.get("villages"), list):
-            for sub in it["villages"]:
-                if not isinstance(sub, dict):
-                    return None
-                out.append(sub)
-        else:
-            out.append(it)
-    return out
+    """viewData.ownPlayer.villageList 攤平成村莊 dict 的 list（群組會展開）。B1 起與 village_list.py 共用 own_villages。"""
+    return _shared_own_villages(data)
 
 
 # ---------------------------------------------------------------- dorf1
