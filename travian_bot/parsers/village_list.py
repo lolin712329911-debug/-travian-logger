@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/parsers/village_list.py（ps-02）
-版本：v0.1（A2a-1）
+版本：v0.2（B1：新增 own_villages，展開 viewData 裡的村莊群組；village.py 改共用它）｜v0.1（A2a-1）
 用途：目前選中的村莊（did、座標）、家的座標、頁面上全部村莊的清單。純函式：HTML 進、資料出。
 依賴：cm-01（models，VillageRef）、cm-03（constants，BIDI）、cm-11（schema，ParseError）。
 部署狀態：未部署（GA 前不 live）。
@@ -11,6 +11,8 @@ travian_bot/parsers/village_list.py（ps-02）
   parse_active_village(html, map_half=None) → did（int）或 None
   resolve_home(html, map_half=None)         → (x, y) 或 None
   parse_village_list(html, map_half=None)   → list[VillageRef]；讀不到或前後矛盾丟 ParseError
+  own_villages(data)                        → viewData.ownPlayer.villageList 攤平成村莊 dict 的 list（群組 villages 會展開）；
+                                              結構不對回 None。parsers/village.py 與本檔共用同一份（B1）
   map_half 有給時，座標超出 ±map_half 視為讀不到（active／home 回 None；list 丟 ParseError）；
   沒給就略過範圍檢查（不猜預設，同 schema 的 ctx 慣例）。
 
@@ -41,7 +43,7 @@ from ..common.constants import BIDI
 from ..common.models import VillageRef
 from ..common.schema import ParseError
 
-__all__ = ["parse_active_village", "resolve_home", "parse_village_list"]
+__all__ = ["parse_active_village", "resolve_home", "parse_village_list", "own_villages"]
 
 _PAGE = "village_list"
 _VIEWDATA_RE = re.compile(r"viewData\s*:\s*")
@@ -67,6 +69,27 @@ def _view_data(html: Any) -> Optional[dict]:
 
 def _is_int(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
+
+
+def own_villages(data: Optional[dict]) -> Optional[List[dict]]:
+    """viewData.ownPlayer.villageList → 村莊 dict 的 list；清單裡的村莊群組（帶 villages 子清單）會展開。
+    結構不對（不是清單、有非物件項目、群組子項不是物件）回 None。順序＝頁面順序，群組內的村接在群組位置上。"""
+    own = data.get("ownPlayer") if data else None
+    raw = own.get("villageList") if isinstance(own, dict) else None
+    if not isinstance(raw, list):
+        return None
+    out: List[dict] = []
+    for it in raw:
+        if not isinstance(it, dict):
+            return None
+        if isinstance(it.get("villages"), list):
+            for sub in it["villages"]:
+                if not isinstance(sub, dict):
+                    return None
+                out.append(sub)
+        else:
+            out.append(it)
+    return out
 
 
 def _coords_from_text(text: str) -> Optional[Tuple[int, int]]:
@@ -171,9 +194,9 @@ def parse_village_list(html: str, map_half: Optional[int] = None) -> List[Villag
     own = data.get("ownPlayer")
     if not isinstance(own, dict):
         raise ParseError(_PAGE, "viewData.ownPlayer 不存在或不是物件")
-    raw = own.get("villageList")
-    if not isinstance(raw, list) or not raw:
-        raise ParseError(_PAGE, "villageList 不存在、不是清單或是空的")
+    raw = own_villages(data)
+    if not raw:
+        raise ParseError(_PAGE, "villageList 不存在、結構不對（含群組）或是空的")
     cur = own.get("village")
     active_did = cur.get("id") if isinstance(cur, dict) else None
     if not _is_int(active_did):
