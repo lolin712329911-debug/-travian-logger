@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/orchestrator.py（ap-08）
-版本：v0.1.1（A6b，單村版；B3 擴成多村；log 不重複 did）
+版本：v0.2（B1：run 加 lock_gated；輪首閘門已由 main 呼叫 village_cycle.run_lock_gate 做完時，逐村不再核對鎖）｜v0.1.1（A6b，單村版；B3 擴成多村；log 不重複 did）
 用途：一輪的總指揮：排村莊順序→逐村 run_village_cycle→帳號級 stage→寫彙總。
       村級例外隔離（只記錄、不關帳號）；SessionLost 往上丟，由 app/main 處理（disable／通知）。
 依賴：ap-02、ap-03、ap-04、ap-07、cm-01、cm-10、if-01。
@@ -52,7 +52,8 @@ def _counts(results: Sequence[StageResult]) -> Dict[str, int]:
     return out
 
 
-def run(rc: RunContext, refs: Sequence[VillageRef], vcs: Sequence[VillageContext]) -> RunReport:
+def run(rc: RunContext, refs: Sequence[VillageRef], vcs: Sequence[VillageContext], *,
+        lock_gated: bool = False) -> RunReport:
     report = RunReport()
     known = {r.did for r in refs}
     for vc in order_villages(vcs):
@@ -62,7 +63,8 @@ def run(rc: RunContext, refs: Sequence[VillageRef], vcs: Sequence[VillageContext
             report.errors.append(msg)
             continue
         try:
-            run_ = village_cycle.run_village_cycle(rc, vc)
+            run_ = (village_cycle.run_village_cycle(rc, vc, lock_check=False) if lock_gated
+                    else village_cycle.run_village_cycle(rc, vc))
         except SessionLost:
             raise
         except Exception as exc:  # noqa: BLE001  村級例外隔離：不關帳號、不影響其他村
