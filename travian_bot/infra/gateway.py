@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/infra/gateway.py（if-02）
-版本：v0.2（A5a 追加 Response.headers、base_url、click；既有行為不變）｜v0.1（A4a；B1 才加 did／newdid）
+版本：v0.3（B1：get 的 did 改為實際切村，網址加 newdid；did＝None 時行為不變）｜v0.2（A5a 追加 Response.headers、base_url、click；既有行為不變）｜v0.1（A4a；B1 才加 did／newdid）
 用途：對遊戲伺服器的唯一出口：抓頁（瀏覽器渲染或純 HTTP）、送出網址、API 呼叫、URL 白名單、
       請求計數與耗時。網址一律由 ServerProfile.base_url 組出。**不驗證頁面內容**（§6.6）。
 依賴：cm-01（ServerProfile，只用 base_url）、cm-03（A4a 沒有實際 import）。
@@ -17,7 +17,8 @@ travian_bot/infra/gateway.py（if-02）
   4. 舊碼沒有隨機等待與重試；機制做好、預設值全部 0（行為不變），數值留給 B3 時間預算。
      只有 GET 的傳輸錯誤會重試；POST 與 submit 永不重送（可能已送達）。
   5. 所有請求都過 safe_url：必須是 base_url 同源的 https 網址（或相對路徑）。
-  6. did 參數保留但不使用（B1 才加）。
+  6. did 參數（v0.3 起生效）：給了就在網址加 newdid=<did>，伺服器端把「目前村」切到該村再回該頁。
+     切村是伺服器端狀態，會影響之後所有請求，所以只給 village_switch 與明確要切村的呼叫端用；沒給＝不動。
 
 v0.2（A5a）追加，既有簽名與行為不變：
   - Response.headers：回應標頭（鍵一律小寫；預設空 dict）。轉移的 PUT 要讀回應標頭的 x-nonce（transfer_io v1.2 ✓）。
@@ -145,7 +146,9 @@ class Gateway:
         """抓一頁，回 html。
         預設用瀏覽器渲染（page.goto＋page.content，等 networkidle）；raw=True 改純 HTTP（不執行 JS）。
         raw_if(html) 回 True 時，再用純 HTTP 抓同一頁並回傳那份（取代舊 need_cost 備援）。
-        did：B1 才用，A4a 忽略。"""
+        did：給了就帶 newdid 切到該村（v0.3）；None＝不切。"""
+        if did is not None:
+            path = self._with_newdid(path, did)
         url = self._url(path)
         if raw:
             return self._retry_get(url, lambda: self._ctx().request.get(url).text())
@@ -225,6 +228,22 @@ class Gateway:
         page = self._session.page
         page.goto(url, wait_until="networkidle")
         return page.content()
+
+    @staticmethod
+    def _with_newdid(path: str, did: Any) -> str:
+        """路徑加上 newdid=<did>。did 需為 int ≥ 1；路徑已有 newdid 就拒絕（避免兩個村互相打架）。"""
+        if isinstance(did, bool) or not isinstance(did, int) or did < 1:
+            raise ValueError("did 需為 int ≥ 1")
+        if not isinstance(path, str) or not path.strip():
+            raise GatewayError("路徑不可為空")
+        if "newdid=" in path:
+            raise GatewayError("路徑已含 newdid，不可再給 did")
+        frag = ""
+        if "#" in path:
+            path, frag = path.split("#", 1)
+            frag = "#" + frag
+        sep = "&" if "?" in path else "?"
+        return f"{path}{sep}newdid={did}{frag}"
 
     def _url(self, path: str) -> str:
         if not isinstance(path, str) or not path.strip():
