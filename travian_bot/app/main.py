@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/main.py（ap-01）
-版本：v0.2（B1：輪首閘門 run_lock_gate；_build_contexts 回 (vcs, multi)）｜v0.1.1（A6b：merge_settings 例外改為 hold＋通知；hard 啟動檢查 hold 也通知）
+版本：v0.3（B2：_build_contexts 讀 Villages 含空白欄、偵測新村追加一列（只在多村模式）、village_table_warnings 逐項 WARN）｜v0.2（B1：輪首閘門 run_lock_gate；_build_contexts 回 (vcs, multi)）｜v0.1.1（A6b：merge_settings 例外改為 hold＋通知；hard 啟動檢查 hold 也通知）
 用途：GitHub Actions 入口（`python -m travian_bot.app.main`）。
       讀 Secrets→開 Sheet 讀 Config→建 Session／Gateway／RunContext→確認登入→讀村莊清單→
       啟動檢查（verify_against_page；hard＝本輪 hold）→merge_settings→orchestrator.run→存 session。
@@ -70,14 +70,28 @@ def _fetch_dorf1(rc: RunContext) -> str:
 
 
 def _build_contexts(cfg: Dict[str, Any], sh: Any, refs: Any) -> Any:
-    """merge_settings 的包裝：不合法（main_did 不在頁面清單、無法選村、Villages 列尚未支援等）＝本輪 hold。
+    """merge_settings 的包裝：不合法（main_did 不在頁面清單、無法選村、Villages 表格式不合法等）＝本輪 hold。
 
     成功回 (list[VillageContext], multi)；multi＝Villages 有列（多村模式）。失敗 _say＋notify 後回 None（呼叫端 return 1）。
+    B2：多村模式下，頁面上有、Villages 還沒有的村會追加一列（enabled＝FALSE 待設定，追加失敗只 WARN）；
+    Villages 與頁面／Config 的不一致逐項 WARN，不擋。
     """
     try:
-        villages = village_repo.load_villages(sh)
-        return config_schema.merge_settings(cfg, villages, refs), bool(villages)
-    except (ValidationError, NotImplementedError) as exc:
+        villages, blanks = village_repo.load_villages_detail(sh)
+        if villages:
+            try:
+                added = village_repo.add_detected(sh, refs)
+            except Exception as exc:  # noqa: BLE001  追加失敗不影響本輪
+                added = []
+                _say("WARN", f"偵測新村追加 Villages 列失敗（{type(exc).__name__}）")
+            if added:
+                msg = "偵測到新村 " + "、".join(str(d) for d in added) + "，已在 Villages 追加列（enabled＝FALSE，請填好設定再啟用）"
+                _say("INFO", msg)
+                notify(msg)
+            for w in config_schema.village_table_warnings(cfg, villages, refs):
+                _say("WARN", w)
+        return config_schema.merge_settings(cfg, villages, refs, blanks=blanks), bool(villages)
+    except (ValidationError, NotImplementedError, village_repo.VillageTableError) as exc:
         msg = f"村莊設定合併失敗，本輪 hold（{type(exc).__name__}）：{exc}"
         _say("ERROR", msg)
         notify(msg)

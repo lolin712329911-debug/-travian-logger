@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/village_cycle.py（ap-07）
-版本：v0.2.1（修正：輪首閘門 hold 在 main_did 未填時也寫 Actions——log_event 加 did 備援參數，閘門傳頁面上目前村）｜v0.2（B1：實際切村；換村清 rc.pages＋頁面屬於該村的不變量；新增 run_lock_gate 帳號級輪首閘門，run_village_cycle 可用 lock_check=False 略過逐村鎖）｜v0.1.2（GA 修正：record_main 要 UTC 字串，改傳 serialize.to_utc_str(rc.io.now())；v0.1.1：動作名稱改用 constants.ACTION_VILLAGE_SKIP）
+版本：v0.3（B1 收尾：換村改用 switch_active，切村回應已核對所以省掉再 assert 的一次 GET；新增 prepare_account_stages——多村時帳號級 stage 前切回英雄村（hero_did）或主村；通知去重：輪首閘門 hold 同一 did 6 小時只通知一次，通知列 result＝failed、被抑制的重複列 result＝skipped）｜v0.2.1（修正：輪首閘門 hold 在 main_did 未填時也寫 Actions——log_event 加 did 備援參數，閘門傳頁面上目前村）｜v0.2（B1：實際切村；換村清 rc.pages＋頁面屬於該村的不變量；新增 run_lock_gate 帳號級輪首閘門，run_village_cycle 可用 lock_check=False 略過逐村鎖）｜v0.1.2（GA 修正：record_main 要 UTC 字串，改傳 serialize.to_utc_str(rc.io.now())；v0.1.1：動作名稱改用 constants.ACTION_VILLAGE_SKIP）
 用途：單一村莊一輪的流程：核對目前村莊→village_lock→observe→依 registry 順序跑村級 stage。
       寫入類 stage 執行前再核對一次目前村莊；不符則該村剩餘寫入 stage 全記 skipped、不 disable()。
 依賴：ap-02、ap-03、ap-04、ap-05、dm-09、ac-01、cm-01、cm-03、cm-04、cm-10、if-01、if-05。
@@ -135,6 +135,26 @@ def _record_player(rc: RunContext, vc: VillageContext, snap: VillageSnapshot) ->
     observe.write_player_state(rc, vc, info, snap, vc.build_settings.queue_slots)
 
 
+GATE_NOTIFY_INTERVAL_H = 6.0     # 閘門 hold 的通知間隔（與 4.1「計畫被拒」同為 6 小時）
+
+
+def _gate_notify_due(rc: RunContext, did: Optional[int]) -> bool:
+    """閘門 hold 該不該通知：同一 did 最近一筆「村莊跳過、result＝failed」距今 ≥ 6 小時（或沒有）才通知。
+    沒有 did、讀取失敗、時間讀不懂（last_action_age_hours 會 warn 並回 0.0）一律照常通知——hold 是要人處理的事，寧可多通知。"""
+    if did is None:
+        return True
+    problems: List[str] = []
+    try:
+        age = rc.io.last_action_age_hours(rc.sh, ACTION_VILLAGE_SKIP, did, "failed", warn=problems.append)
+    except Exception as exc:  # noqa: BLE001
+        rc.warn(f"閘門通知去重查詢失敗（{type(exc).__name__}），照常通知")
+        return True
+    if problems:
+        rc.warn("閘門通知去重讀不到 Actions，照常通知")
+        return True
+    return age is None or age >= GATE_NOTIFY_INTERVAL_H
+
+
 def run_lock_gate(rc: RunContext, refs: Sequence[VillageRef], vcs: Sequence[VillageContext], *, multi: bool,
                   record_lock: Callable[[RunContext, VillageLock], None] = _record_lock) -> Optional[str]:
     """B1 帳號級輪首閘門（2.8.2）。通過回 None；hold 回原因（已 log＋寫 Actions＋通知，不呼叫 disable()）。
@@ -152,9 +172,14 @@ def run_lock_gate(rc: RunContext, refs: Sequence[VillageRef], vcs: Sequence[Vill
 
     def _hold(reason: str) -> str:
         msg = f"輪首閘門 hold：{reason}"
+        hold_did = rc.cfg.get("main_did") or page_did
+        due = _gate_notify_due(rc, hold_did)
         log_line(rc, "ERROR", "village_lock", None, msg)
-        log_event(rc, None, ACTION_VILLAGE_SKIP, "skipped", msg, did=rc.cfg.get("main_did") or page_did)
-        rc.io.notify(msg)
+        # 通知列 result＝failed（去重只查這種列）；6 小時內重複的 hold 寫 skipped、不再通知
+        log_event(rc, None, ACTION_VILLAGE_SKIP, "failed" if due else "skipped",
+                  msg if due else f"{msg}（{GATE_NOTIFY_INTERVAL_H:g} 小時內已通知，本次不重複通知）", did=hold_did)
+        if due:
+            rc.io.notify(msg)
         return reason
 
     if decision.kind == "hold":
@@ -183,8 +208,8 @@ def run_village_cycle(rc: RunContext, vc: VillageContext, *,
     gw = rc.gateway
     map_half = rc.profile.map_half
     if not village_switch.assert_active(gw, vc.did, map_half=map_half):
-        village_switch.switch_to(gw, vc.did, map_half=map_half)       # B1：實際切村（newdid）
-        if not village_switch.assert_active(gw, vc.did, map_half=map_half):
+        # B1：實際切村（newdid）；切村回應的頁面已讀出目前村，不符就跳過（不再多抓一次 dorf1）
+        if village_switch.switch_active(gw, vc.did, map_half=map_half) != vc.did:
             return _skipped(rc, vc, f"目前村莊不是 {vc.did}")
     rc.bind_pages(vc.did, map_half)                                    # 換村清 rc.pages
     rc.assert_pages_belong(vc.did, map_half)                           # 不變量：快取頁面屬於這一村
@@ -236,6 +261,27 @@ def run_village_cycle(rc: RunContext, vc: VillageContext, *,
             except Exception as exc:  # noqa: BLE001
                 rc.warn(f"{stage.name} 的 snapshot_updates 套用失敗（{type(exc).__name__}），沿用原快照")
     return VillageRun(did=vc.did, snapshot=snap, results=results, skipped_reason=None)
+
+
+def prepare_account_stages(rc: RunContext, refs: Sequence[VillageRef], ran_dids: Sequence[int]) -> Optional[str]:
+    """帳號級 stage（hero 等）之前：跑過多於一村時，session 與 rc.pages 都停在最後一村，這裡切回英雄村（hero_did 在清單內）、
+    否則主村（main_did），並 bind_pages 換成那一村。成功或不需要回 None；回字串＝原因，呼叫端略過帳號級 stage。
+    跑過 ≤1 村時什麼都不做（0 個請求），單村行為不變。最後一村已經是目標村時也不送請求。
+    GatewayError／SessionLost 往上丟（呼叫端處理）。"""
+    if len(set(ran_dids)) <= 1:
+        return None
+    page = {r.did for r in refs}
+    hero, main = rc.cfg.get("hero_did"), rc.cfg.get("main_did")
+    target = hero if hero in page else (main if main in page else None)
+    if target is None:
+        return "找不到英雄村或主村，帳號級 stage 略過"
+    if ran_dids[-1] == target and getattr(rc, "pages_did", None) == target:
+        return None
+    map_half = rc.profile.map_half
+    if village_switch.switch_active(rc.gateway, target, map_half=map_half) != target:
+        return f"帳號級 stage 前切回村 {target} 失敗，帳號級 stage 略過"
+    rc.bind_pages(target, map_half)
+    return None
 
 
 def run_village(rc: RunContext, vc: VillageContext) -> List[StageResult]:
