@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/infra/store/village_repo.py（if-06）
-版本：v0.2（B2：load_villages_detail 回傳「哪些欄位是空白」，merge_settings 才能做 列→Config→種族基準 的回退；新增 ensure_villages_tab、add_detected；load_villages 行為不變）｜v0.1（A4b-1）
+版本：v0.2（B2：load_villages_detail 回傳「哪些欄位是空白」，merge_settings 才能做 列→Config→種族基準 的回退；新增 ensure_villages_tab（分頁不存在才建，已存在不動）、add_detected；load_villages 行為不變）｜v0.1（A4b-1）
 用途：Villages 分頁（C6，一列一村）。load_villages／load_villages_detail（唯讀）、set_enabled（村級緊急停用）、
       ensure_villages_tab（建分頁＋表頭，不寫資料列）、add_detected（偵測到頁面上的新村，追加一列 enabled＝FALSE 待設定）。
       人工編輯的分頁：表頭不符只報錯、不覆寫。
@@ -88,14 +88,13 @@ def load_villages(sh: Any) -> List[VillageSettingsRow]:
 
 
 def ensure_villages_tab(sh: Any) -> bool:
-    """沒有 Villages 分頁就建立並寫表頭（不寫任何資料列，所以仍是單村模式）。回傳是否新建。
-    分頁已存在但表頭不符丟 VillageTableError（人工編輯的分頁，不覆寫）。"""
+    """沒有 Villages 分頁才建立並寫表頭（不寫任何資料列，所以仍是單村模式）。回傳是否新建。
+    分頁已存在就一律不動（人工編輯的分頁不覆寫；表頭不符由 load_villages_detail 報錯）。"""
+    if gsheets.get_worksheet(sh, VILLAGES_TAB) is not None:
+        return False
     ws, created = gsheets.ensure_worksheet(sh, VILLAGES_TAB, rows=100, cols=len(VILLAGES_HEADER))
-    first = [] if created else ws.row_values(1)
-    if not any(str(c).strip() for c in first):
+    if created:
         gsheets.batch_write(ws, [list(VILLAGES_HEADER)], start="A1")
-    else:
-        _check_header([first])
     return bool(created)
 
 
