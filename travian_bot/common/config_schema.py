@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/common/config_schema.py（cm-08）
-版本：v0.1.4（B1：登記 hero_did；lock_incomplete 由 error 放寬為只在「有時間沒有 main_did」時才 error，只填 main_did 改 warn lock_autofill）｜v0.1.3（新增躲兵策略鍵 hide_strategy／hide_reinforce_x／hide_reinforce_y）｜v0.1.2（12.4：hero_focus_min_hours 預設 1.0→0.25；market_mode／troop_mode 說明標「尚未實作」）｜v0.1.1（A6a2：focus_mode 改 mode 鍵）｜v0.1（A1b）
+版本：v0.2（B2：merge_settings 多村版——Villages 有列時逐村合併 列→Config→種族基準，逐村 vctx；新增 village_table_warnings）｜v0.1.4（B1：登記 hero_did；lock_incomplete 由 error 放寬為只在「有時間沒有 main_did」時才 error，只填 main_did 改 warn lock_autofill）｜v0.1.3（新增躲兵策略鍵 hide_strategy／hide_reinforce_x／hide_reinforce_y）｜v0.1.2（12.4：hero_focus_min_hours 預設 1.0→0.25；market_mode／troop_mode 說明標「尚未實作」）｜v0.1.1（A6a2：focus_mode 改 mode 鍵）｜v0.1（A1b）
 用途：Config 分頁的鍵登記（型別、預設、允許值、範圍、說明）、讀入時的型別轉換與驗證、
       由 Config 組出 ServerProfile（C11）與單村的 VillageContext（C9）。純函式，不讀環境變數、不開 Sheet。
 依賴：cm-01（models）、cm-04（modes）、cm-06（tribe_data）、cm-10（serialize）、cm-11（schema）、
@@ -40,7 +40,7 @@ travian_bot/common/config_schema.py（cm-08）
 鎖村不完整、版本太新）；warn＝已用預設或已忽略（一般鍵不合法、mode 看不懂、未登記或舊鍵、非預設種族）。
 """
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import game_rules, serialize
 from .models import (BuildSettings, HideContext, ServerProfile, VillageContext, VillageRef,
@@ -51,7 +51,7 @@ from .tribe_data import TRIBES, get_tribe, resolve_tribe
 
 __all__ = ["SCHEMA_VERSION", "DEFAULT_TRIBE", "KeySpec", "CfgProblem", "KEYS", "DEFAULTS", "ORDER",
            "NOTES", "REQUIRED_KEYS", "MODE_KEYS", "MODE_TO_CTX", "LEGACY_KEY_MAP", "normalize_cfg", "validate_cfg",
-           "profile_from_cfg", "merge_settings"]
+           "profile_from_cfg", "merge_settings", "village_table_warnings"]
 
 SCHEMA_VERSION = 1
 DEFAULT_TRIBE = "gaul"          # C11 預設；非此值啟用時警告「未驗證」
@@ -368,17 +368,20 @@ def _pick_village(refs: Sequence[VillageRef], main_did: Optional[int]) -> Villag
 
 
 def merge_settings(cfg: Mapping[str, Any], village_rows: Optional[Sequence[VillageSettingsRow]],
-                   refs: Sequence[VillageRef]) -> List[VillageContext]:
+                   refs: Sequence[VillageRef], *,
+                   blanks: Optional[Mapping[int, Collection[str]]] = None) -> List[VillageContext]:
     """Config＋頁面讀到的村莊 → VillageContext 清單。
 
-    A1b 只做單村模式（沒有 Villages 列）：village_rows 必須為空或 None，否則 NotImplementedError（B2）。
-    選村：main_did 有填就找該村；否則只有一村用該村；否則要剛好一個 active 的村，不然 ValidationError。
-    queue_slots 留空＝tribe_data 的基準條數（Plus 有效再 +1 由 stage 處理，common 層不知道 Plus）。
-    is_capital 以 Config 為準（頁面目前讀不出首都；ref.is_capital 不參與）。modes 的 focus 固定 'off'（見檔頭 3）。
+    單村模式（沒有 Villages 列）：
+      選村：main_did 有填就找該村；否則只有一村用該村；否則要剛好一個 active 的村，不然 ValidationError。
+      queue_slots 留空＝tribe_data 的基準條數（Plus 有效再 +1 由 stage 處理，common 層不知道 Plus）。
+      is_capital 以 Config 為準（頁面目前讀不出首都；ref.is_capital 不參與）。modes 的 focus 固定 'off'（見檔頭 3）。
+    多村模式（Villages 有列，B2）：見 _merge_multi。blanks＝village_repo.load_villages_detail 回傳的「各列空白欄位」，
+      沒給就把列的值當成都是明確填的。
     驗證失敗丟 ValidationError（不靜默用預設）。
     """
     if village_rows:
-        raise NotImplementedError("多村模式（Villages 列）由 B2 實作")
+        return _merge_multi(cfg, village_rows, refs, blanks or {})
     c, problems = normalize_cfg(cfg)
     for p in problems:
         if p.severity == "error" and p.key in _MERGE_KEYS:
@@ -400,3 +403,81 @@ def merge_settings(cfg: Mapping[str, Any], village_rows: Optional[Sequence[Villa
     settings.ensure_valid(vctx)
     ctx.ensure_valid(vctx)
     return [ctx]
+
+
+# ---------------------------------------------------------------- B2：多村合併
+_ROW_MODE_KEYS = {"hide_mode": "hide", "guard_mode": "guard", "fill_mode": "fill_in"}   # Villages 的 mode 欄 → ctx.modes 鍵
+
+
+def _merge_multi(cfg: Mapping[str, Any], rows: Sequence[VillageSettingsRow], refs: Sequence[VillageRef],
+                 blanks: Mapping[int, Collection[str]]) -> List[VillageContext]:
+    """Villages 有列的多村合併。回退順序：列→Config→種族基準。每個村各建一份 vctx 驗證。
+
+    ・只處理「頁面村莊清單裡也有」的列（要 ref 才有名稱與座標）；列在頁面上找不到的見 village_table_warnings。
+    ・enabled：Config enabled＝FALSE（帳號緊急停止）時所有村都 FALSE；否則列的值（空白用 Config）。
+    ・is_capital：只看列（空白＝FALSE；Config 的 is_capital 是單村模式用的，多村不用）。role 空白＝依 is_capital 推得。
+    ・queue_slots：列→Config→種族基準。priority：列（空白＝100）。
+    ・hide／guard／fill_in 的 mode：列有填就覆蓋 Config，空白用 Config；其他 mode 只取 Config。
+    ・build_order：列有填用列的；空白時只有 main_did 那一村退回 Config 的（Config 只有一份，套給每村會錯）。
+    ・target_level、max_builds 等仍是帳號級（取 Config）。queue_slots 的「種族基準＋Plus」自動推得尚未做（見 8.2 待決）。
+    ・Config 的 is_capital 不參與多村；列的 is_capital 與 main_did 不同村只警告（village_table_warnings），不擋。
+    """
+    c, problems = normalize_cfg(cfg)
+    for p in problems:
+        if p.severity == "error" and p.key in _MERGE_KEYS:
+            raise ValidationError("Config", p.key, None, p.rule)
+    spec = get_tribe(c["tribe"])
+    by_did = {r.did: r for r in refs}
+    out: List[VillageContext] = []
+    for row in rows:
+        ref = by_did.get(row.did)
+        if ref is None:
+            continue
+        blank = blanks.get(row.did, ())
+        is_capital = False if "is_capital" in blank else bool(row.is_capital)
+        if "queue_slots" in blank:
+            slots = c["queue_slots"] if c["queue_slots"] is not None else spec.base_queue_slots
+        else:
+            slots = row.queue_slots
+        enabled = bool(c["enabled"]) and (bool(c["enabled"]) if "enabled" in blank else bool(row.enabled))
+        priority = 100 if "priority" in blank else row.priority
+        role = ("capital" if is_capital else "resource") if "role" in blank else row.role
+        build_order = row.build_order or (c["build_order"] if row.did == c["main_did"] else None) or None
+        modes = {ctx_key: c[cfg_key] for cfg_key, ctx_key in MODE_TO_CTX.items()}
+        for col, ctx_key in _ROW_MODE_KEYS.items():
+            if getattr(row, col) is not None:
+                modes[ctx_key] = getattr(row, col)
+        settings = BuildSettings(target_level=c["target_level"], queue_slots=slots, build_order=build_order)
+        ctx = VillageContext(
+            did=ref.did, name=ref.name, x=ref.x, y=ref.y, is_capital=is_capital, role=role, enabled=enabled,
+            priority=priority, build_settings=settings, modes=modes,
+            hide_context=HideContext(home_x=ref.x, home_y=ref.y, oases=(), blocked=(), tribe=c["tribe"]))
+        vctx = {"tribe": c["tribe"], "tribes": set(TRIBES), "is_capital": is_capital,
+                "max_non_capital_level": game_rules.MAX_NON_CAPITAL_FIELD_LEVEL}
+        settings.ensure_valid(vctx)                  # 逐村各一份 vctx：非首都資源田上限依該村自己的 is_capital
+        ctx.ensure_valid(vctx)
+        out.append(ctx)
+    return out
+
+
+def village_table_warnings(cfg: Mapping[str, Any], rows: Sequence[VillageSettingsRow],
+                           refs: Sequence[VillageRef]) -> List[str]:
+    """多村模式下 Villages 與頁面／Config 的不一致（只警告，不擋）。單村模式（rows 空）回 []。
+    ・啟用的列在頁面村莊清單找不到（村被占領、放棄或 did 打錯）→ 該村不會被處理。
+    ・main_did 在頁面上、但 Villages 沒有它的列 → 主村不會被處理。
+    ・有列的 is_capital＝TRUE 與 main_did 不同村（2.8.1：只警告）。"""
+    if not rows:
+        return []
+    c, _ = normalize_cfg(cfg)
+    page = {r.did for r in refs}
+    out: List[str] = []
+    for row in rows:
+        if row.enabled and row.did not in page:
+            out.append(f"Villages 的村 {row.did} 不在頁面村莊清單，本輪不處理")
+    main = c["main_did"]
+    if main is not None and main in page and main not in {r.did for r in rows}:
+        out.append(f"main_did {main} 沒有 Villages 列，主村本輪不會被處理")
+    cap = next((r.did for r in rows if r.is_capital), None)
+    if cap is not None and main is not None and cap != main:
+        out.append(f"Villages 的首都（is_capital＝TRUE）是村 {cap}，與 main_did {main} 不同村")
+    return out
