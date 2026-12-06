@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/main.py（ap-01）
-版本：v0.3（B2：_build_contexts 讀 Villages 含空白欄、偵測新村追加一列（只在多村模式）、village_table_warnings 逐項 WARN）｜v0.2（B1：輪首閘門 run_lock_gate；_build_contexts 回 (vcs, multi)）｜v0.1.1（A6b：merge_settings 例外改為 hold＋通知；hard 啟動檢查 hold 也通知）
+版本：v0.3（B2：Villages 為空時確保分頁與表頭存在（ensure_villages_tab）、_build_contexts 讀 Villages 含空白欄、偵測新村追加一列（只在多村模式）、village_table_warnings 逐項 WARN）｜v0.2（B1：輪首閘門 run_lock_gate；_build_contexts 回 (vcs, multi)）｜v0.1.1（A6b：merge_settings 例外改為 hold＋通知；hard 啟動檢查 hold 也通知）
 用途：GitHub Actions 入口（`python -m travian_bot.app.main`）。
       讀 Secrets→開 Sheet 讀 Config→建 Session／Gateway／RunContext→確認登入→讀村莊清單→
       啟動檢查（verify_against_page；hard＝本輪 hold）→merge_settings→orchestrator.run→存 session。
@@ -78,6 +78,12 @@ def _build_contexts(cfg: Dict[str, Any], sh: Any, refs: Any) -> Any:
     """
     try:
         villages, blanks = village_repo.load_villages_detail(sh)
+        if not villages:
+            try:                                    # Villages 沒有資料列：確保分頁與表頭存在（只建分頁，仍是單村模式）
+                if village_repo.ensure_villages_tab(sh):
+                    _say("INFO", "已建立 Villages 分頁（只有表頭，仍是單村模式；要啟用多村請在第 2 列填主村）")
+            except Exception as exc:  # noqa: BLE001  建分頁失敗不影響本輪
+                _say("WARN", f"建立 Villages 分頁失敗（{type(exc).__name__}）")
         if villages:
             try:
                 added = village_repo.add_detected(sh, refs)
