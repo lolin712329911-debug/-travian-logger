@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/actions/village_switch.py（ac-01）
-版本：v0.2（B1：switch_to 實際切村；新增 read_active）｜v0.1（A5b；B1 才實際切村）
+版本：v0.3（新增 switch_active：送切村請求並回傳回應頁面的目前村，讓呼叫端不必再多抓一次 dorf1 核對；switch_to 改用它）｜v0.2（B1：switch_to 實際切村；新增 read_active）｜v0.1（A5b；B1 才實際切村）
 用途：read_active(gw, map_half=None) → did｜None；switch_to(gw, did, *, map_half=None, active_did=None) → ExecResult；
       assert_active(gw, did, *, map_half=None) → bool。
 依賴：if-02（Gateway，v0.3 起 get 支援 did）、ps-02（parse_active_village）、cm-03（PATH_DORF1）、cm-02（ExecResult）。
@@ -27,7 +27,7 @@ from ..common.decisions import ExecResult
 from ..infra.gateway import Gateway
 from ..parsers.village_list import parse_active_village
 
-__all__ = ["read_active", "switch_to", "assert_active"]
+__all__ = ["read_active", "switch_active", "switch_to", "assert_active"]
 
 
 def _check_did(did) -> None:
@@ -41,13 +41,20 @@ def read_active(gw: Gateway, map_half=None) -> Optional[int]:
     return parse_active_village(html, map_half)
 
 
+def switch_active(gw: Gateway, did: int, *, map_half=None) -> Optional[int]:
+    """送切村請求（GET dorf1.php?newdid=<did>，純 HTTP），回傳回應頁面顯示的目前村；讀不到或兩處來源不一致回 None。
+    不做「已在目標村」的短路（要短路用 switch_to 的 active_did）。切村請求失敗（GatewayError）往上丟。"""
+    _check_did(did)
+    html = gw.get(PATH_DORF1, raw=True, did=did)
+    return parse_active_village(html, map_half)
+
+
 def switch_to(gw: Gateway, did: int, *, map_half=None, active_did: Optional[int] = None) -> ExecResult:
     """把伺服器端的目前村切到 did（見檔頭）。"""
     _check_did(did)
     if active_did is not None and active_did == did:
         return ExecResult("skipped", f"已在村 {did}，不切村", 0, None)
-    html = gw.get(PATH_DORF1, raw=True, did=did)
-    now = parse_active_village(html, map_half)
+    now = switch_active(gw, did, map_half=map_half)
     if now == did:
         return ExecResult("ok", f"已切到村 {did}", 1, None)
     return ExecResult("failed", f"切村後目前村莊不是 {did}", 1, None)
