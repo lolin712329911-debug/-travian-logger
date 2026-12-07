@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/village_cycle.py（ap-07）
-版本：v0.3（B1 收尾：換村改用 switch_active，切村回應已核對所以省掉再 assert 的一次 GET；新增 prepare_account_stages——多村時帳號級 stage 前切回英雄村（hero_did）或主村；通知去重：輪首閘門 hold 同一 did 6 小時只通知一次，通知列 result＝failed、被抑制的重複列 result＝skipped）｜v0.2.1（修正：輪首閘門 hold 在 main_did 未填時也寫 Actions——log_event 加 did 備援參數，閘門傳頁面上目前村）｜v0.2（B1：實際切村；換村清 rc.pages＋頁面屬於該村的不變量；新增 run_lock_gate 帳號級輪首閘門，run_village_cycle 可用 lock_check=False 略過逐村鎖）｜v0.1.2（GA 修正：record_main 要 UTC 字串，改傳 serialize.to_utc_str(rc.io.now())；v0.1.1：動作名稱改用 constants.ACTION_VILLAGE_SKIP）
+版本：v0.3.1（新增 report_hold、page_hold_did：hold 的共同收尾——log、寫 Actions、6 小時一次通知；輪首閘門改用它，main 的「村莊設定合併失敗」與「啟動檢查 hard」hold 也用它）｜v0.3（B1 收尾：換村改用 switch_active，切村回應已核對所以省掉再 assert 的一次 GET；新增 prepare_account_stages——多村時帳號級 stage 前切回英雄村（hero_did）或主村；通知去重：輪首閘門 hold 同一 did 6 小時只通知一次，通知列 result＝failed、被抑制的重複列 result＝skipped）｜v0.2.1（修正：輪首閘門 hold 在 main_did 未填時也寫 Actions——log_event 加 did 備援參數，閘門傳頁面上目前村）｜v0.2（B1：實際切村；換村清 rc.pages＋頁面屬於該村的不變量；新增 run_lock_gate 帳號級輪首閘門，run_village_cycle 可用 lock_check=False 略過逐村鎖）｜v0.1.2（GA 修正：record_main 要 UTC 字串，改傳 serialize.to_utc_str(rc.io.now())；v0.1.1：動作名稱改用 constants.ACTION_VILLAGE_SKIP）
 用途：單一村莊一輪的流程：核對目前村莊→village_lock→observe→依 registry 順序跑村級 stage。
       寫入類 stage 執行前再核對一次目前村莊；不符則該村剩餘寫入 stage 全記 skipped、不 disable()。
 依賴：ap-02、ap-03、ap-04、ap-05、dm-09、ac-01、cm-01、cm-03、cm-04、cm-10、if-01、if-05。
@@ -38,7 +38,7 @@ from . import observe, registry
 from .run_context import RunContext
 from .stage_base import run_stage, stage_mode
 
-__all__ = ["VillageRun", "run_village", "run_village_cycle", "run_lock_gate", "apply_updates", "log_line", "log_event"]
+__all__ = ["VillageRun", "run_village", "run_village_cycle", "run_lock_gate", "report_hold", "page_hold_did", "apply_updates", "log_line", "log_event"]
 
 _FROZEN_KEYS = ("did",)
 
@@ -155,6 +155,23 @@ def _gate_notify_due(rc: RunContext, did: Optional[int]) -> bool:
     return age is None or age >= GATE_NOTIFY_INTERVAL_H
 
 
+def page_hold_did(rc: RunContext, refs: Sequence[VillageRef]) -> Optional[int]:
+    """hold 的 Actions 列要帶的 did：Config 的 main_did；沒填就用頁面目前選中的村，再沒有就第一個。"""
+    active = next((r.did for r in refs if r.active), refs[0].did if refs else None)
+    return rc.cfg.get("main_did") or active
+
+
+def report_hold(rc: RunContext, msg: str, *, did: Optional[int], stage: str = "village_lock") -> None:
+    """hold 的共同收尾：log ERROR、寫一列 Actions、通知 6 小時一次（同一 did）。不丟例外（寫入失敗只 rc.warn）。
+    通知列 result＝failed（去重只查這種列）；6 小時內重複的 hold 寫 skipped、不再通知。"""
+    due = _gate_notify_due(rc, did)
+    log_line(rc, "ERROR", stage, None, msg)
+    log_event(rc, None, ACTION_VILLAGE_SKIP, "failed" if due else "skipped",
+              msg if due else f"{msg}（{GATE_NOTIFY_INTERVAL_H:g} 小時內已通知，本次不重複通知）", did=did)
+    if due:
+        rc.io.notify(msg)
+
+
 def run_lock_gate(rc: RunContext, refs: Sequence[VillageRef], vcs: Sequence[VillageContext], *, multi: bool,
                   record_lock: Callable[[RunContext, VillageLock], None] = _record_lock) -> Optional[str]:
     """B1 帳號級輪首閘門（2.8.2）。通過回 None；hold 回原因（已 log＋寫 Actions＋通知，不呼叫 disable()）。
@@ -171,15 +188,7 @@ def run_lock_gate(rc: RunContext, refs: Sequence[VillageRef], vcs: Sequence[Vill
     page_did = next((r.did for r in refs if r.active), page_dids[0] if page_dids else None)
 
     def _hold(reason: str) -> str:
-        msg = f"輪首閘門 hold：{reason}"
-        hold_did = rc.cfg.get("main_did") or page_did
-        due = _gate_notify_due(rc, hold_did)
-        log_line(rc, "ERROR", "village_lock", None, msg)
-        # 通知列 result＝failed（去重只查這種列）；6 小時內重複的 hold 寫 skipped、不再通知
-        log_event(rc, None, ACTION_VILLAGE_SKIP, "failed" if due else "skipped",
-                  msg if due else f"{msg}（{GATE_NOTIFY_INTERVAL_H:g} 小時內已通知，本次不重複通知）", did=hold_did)
-        if due:
-            rc.io.notify(msg)
+        report_hold(rc, f"輪首閘門 hold：{reason}", did=rc.cfg.get("main_did") or page_did)
         return reason
 
     if decision.kind == "hold":
