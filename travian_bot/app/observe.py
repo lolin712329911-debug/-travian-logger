@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/observe.py（ap-05）
-版本：v0.1.4（GA-fix2：移除 [診斷 dorf1] 暫時診斷）｜v0.1.3（GA-fix1：快取的 dorf1 缺成本就純 HTTP 重抓；不論誰先抓）｜v0.1.2（GA-fix1 診斷：每輪印一行 [診斷 dorf1]，查出成本備援有沒有生效；查清後移除）｜v0.1.1（GA-fix1：dorf1 抓取改用 rc.dorf1_raw_if，成本被渲染清空時改抓原始 HTML）｜v0.1（A6a1）
+版本：v0.1.5（B1 收尾：多村帳號的 main_did 那村 dorf2 沒有皇宮時 rc.warn；用已解析的 dorf2，不多送請求；單村帳號不檢查）｜v0.1.4（GA-fix2：移除 [診斷 dorf1] 暫時診斷）｜v0.1.3（GA-fix1：快取的 dorf1 缺成本就純 HTTP 重抓；不論誰先抓）｜v0.1.2（GA-fix1 診斷：每輪印一行 [診斷 dorf1]，查出成本備援有沒有生效；查清後移除）｜v0.1.1（GA-fix1：dorf1 抓取改用 rc.dorf1_raw_if，成本被渲染清空時改抓原始 HTML）｜v0.1（A6a1）
 用途：每村每輪的唯讀觀察：抓 dorf1／dorf2 → parsers → 組 C2 VillageSnapshot，並把資料記到 Sheet
       （Sheet1／Fields／Buildings／Buildable／Changes／state）。
 依賴：ap-02、if-01（SessionLost）、if-02（GatewayError）、ps-01、ps-03、ps-04、ps-05（HeroState、parse_hero_status）、
@@ -47,6 +47,7 @@ __all__ = ["observe_village", "fetch_build_options", "observe_player", "write_pl
 
 DORF1 = "dorf1.php"
 DORF2 = "dorf2.php"
+PALACE_GID = 26          # 皇宮；✗ 請對照 constants 的 gid_name(26)
 
 
 # ---------------------------------------------------------------- 純函式
@@ -196,6 +197,19 @@ def _make_snapshot(rc: RunContext, vc: VillageContext, d1: Dorf1) -> VillageSnap
     return snap
 
 
+def _palace_warning(rc: RunContext, vc: VillageContext, d2: Dorf2, facts: Optional[PageFacts]) -> None:
+    """main_did 那村的 dorf2 沒有皇宮只警告（2.8.2）；其他村不檢查。用已解析的 dorf2，不多送請求。
+    只在帳號有多於一個村時才檢查（頁面村莊清單 facts.villages）：單村帳號的出生村本來就可能沒有皇宮（2.8.6），不吵。"""
+    main = rc.cfg.get("main_did")
+    if main is None or vc.did != main:
+        return
+    if facts is None or facts.villages is None or len(facts.villages) <= 1:
+        return
+    if any(s.gid == PALACE_GID for s in d2.slots):
+        return
+    rc.warn(f"main_did 那村（{vc.did}）的 dorf2 沒有皇宮（gid {PALACE_GID}）；多村帳號的主村通常是有皇宮的村，請確認 main_did 沒填錯")
+
+
 def observe_village(rc: RunContext, vc: VillageContext) -> VillageSnapshot:
     """唯讀觀察一個村，回傳 C2 快照；並盡力把資料記到 Sheet（失敗只 rc.warn）。"""
     html1 = _fetch_dorf1(rc)
@@ -203,6 +217,7 @@ def observe_village(rc: RunContext, vc: VillageContext) -> VillageSnapshot:
     d1 = parse_dorf1(html1)
     d2 = parse_dorf2(html2)
     facts = parse_page_facts(html1)
+    _palace_warning(rc, vc, d2, facts)
     try:
         hero = parse_hero_status(html1)
         rc.hero = hero
