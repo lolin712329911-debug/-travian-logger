@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/village_cycle.py（ap-07）
-版本：v0.3.1（新增 report_hold、page_hold_did：hold 的共同收尾——log、寫 Actions、6 小時一次通知；輪首閘門改用它，main 的「村莊設定合併失敗」與「啟動檢查 hard」hold 也用它）｜v0.3（B1 收尾：換村改用 switch_active，切村回應已核對所以省掉再 assert 的一次 GET；新增 prepare_account_stages——多村時帳號級 stage 前切回英雄村（hero_did）或主村；通知去重：輪首閘門 hold 同一 did 6 小時只通知一次，通知列 result＝failed、被抑制的重複列 result＝skipped）｜v0.2.1（修正：輪首閘門 hold 在 main_did 未填時也寫 Actions——log_event 加 did 備援參數，閘門傳頁面上目前村）｜v0.2（B1：實際切村；換村清 rc.pages＋頁面屬於該村的不變量；新增 run_lock_gate 帳號級輪首閘門，run_village_cycle 可用 lock_check=False 略過逐村鎖）｜v0.1.2（GA 修正：record_main 要 UTC 字串，改傳 serialize.to_utc_str(rc.io.now())；v0.1.1：動作名稱改用 constants.ACTION_VILLAGE_SKIP）
+版本：v0.4（B3：新增 apply_auto_queue——queue_slots 由種族基準推得的村，偵測到 Plus（dorf1 的 Plus 剩餘秒數＞0）就加 1 條（上限 3）；Stage.requires 檢查：requires＝"hero" 的 stage 只在英雄村跑）｜v0.3.1（新增 report_hold、page_hold_did：hold 的共同收尾——log、寫 Actions、6 小時一次通知；輪首閘門改用它，main 的「村莊設定合併失敗」與「啟動檢查 hard」hold 也用它）｜v0.3（B1 收尾：換村改用 switch_active，切村回應已核對所以省掉再 assert 的一次 GET；新增 prepare_account_stages——多村時帳號級 stage 前切回英雄村（hero_did）或主村；通知去重：輪首閘門 hold 同一 did 6 小時只通知一次，通知列 result＝failed、被抑制的重複列 result＝skipped）｜v0.2.1（修正：輪首閘門 hold 在 main_did 未填時也寫 Actions——log_event 加 did 備援參數，閘門傳頁面上目前村）｜v0.2（B1：實際切村；換村清 rc.pages＋頁面屬於該村的不變量；新增 run_lock_gate 帳號級輪首閘門，run_village_cycle 可用 lock_check=False 略過逐村鎖）｜v0.1.2（GA 修正：record_main 要 UTC 字串，改傳 serialize.to_utc_str(rc.io.now())；v0.1.1：動作名稱改用 constants.ACTION_VILLAGE_SKIP）
 用途：單一村莊一輪的流程：核對目前村莊→village_lock→observe→依 registry 順序跑村級 stage。
       寫入類 stage 執行前再核對一次目前村莊；不符則該村剩餘寫入 stage 全記 skipped、不 disable()。
 依賴：ap-02、ap-03、ap-04、ap-05、dm-09、ac-01、cm-01、cm-03、cm-04、cm-10、if-01、if-05。
@@ -26,6 +26,8 @@ travian_bot/app/village_cycle.py（ap-07）
 from dataclasses import dataclass, field, fields, replace
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+import dataclasses
+
 from ..actions import village_switch
 from ..common import serialize
 from ..common.constants import ACTION_VILLAGE_SKIP   # "村莊跳過"（cm-03，C5／C8）
@@ -34,11 +36,12 @@ from ..common.models import ActionRow, StageResult, VillageContext, VillageLock,
 from ..domain import village_lock
 from ..infra.session import SessionLost
 from ..infra.store import config_repo
+from ..parsers.village import parse_dorf1
 from . import observe, registry
 from .run_context import RunContext
-from .stage_base import run_stage, stage_mode
+from .stage_base import run_stage, stage_mode, unmet_requires
 
-__all__ = ["VillageRun", "run_village", "run_village_cycle", "run_lock_gate", "report_hold", "page_hold_did", "apply_updates", "log_line", "log_event"]
+__all__ = ["VillageRun", "run_village", "run_village_cycle", "run_lock_gate", "report_hold", "page_hold_did", "apply_auto_queue", "apply_updates", "log_line", "log_event"]
 
 _FROZEN_KEYS = ("did",)
 
@@ -121,6 +124,38 @@ def _skipped(rc: RunContext, vc: VillageContext, reason: str) -> VillageRun:
 
 
 # ---------------------------------------------------------------- 主流程
+QUEUE_AUTO_NOTE = "queue_auto"      # rc.stage_notes 的旗標名（鍵 "{did}:queue_auto"）：這個村的 queue_slots 是自動推得（main 設）
+PLUS_EXTRA_SLOTS = 1                # Plus 多 1 條施工佇列
+MAX_QUEUE_SLOTS = 3                 # C6：queue_slots 1～3
+
+
+def apply_auto_queue(rc: RunContext, vc: VillageContext, snap: VillageSnapshot):
+    """queue_slots 由種族基準自動推得的村（main 在 rc.stage_notes 設了旗標）：observe 抓到的 dorf1 顯示 Plus 有效
+    （Plus 剩餘秒數＞0）就加 1 條佇列（上限 3），回 (新 vc, 重算 queue_free_in_s 的新快照)。
+    Config 或 Villages 明確指定 queue_slots 的村不動。用 observe 已抓的 dorf1（rc.pages），不送請求；
+    讀不到或解析失敗一律維持原值（保守：不多開佇列）。Plus 沒偵測到＝不加。"""
+    if not rc.stage_notes.get(f"{vc.did}:{QUEUE_AUTO_NOTE}"):
+        return vc, snap
+    html = rc.pages.get("dorf1.php")
+    if not html:
+        return vc, snap
+    try:
+        d1 = parse_dorf1(html)
+    except Exception:  # noqa: BLE001  observe 已解析過同一頁；這裡失敗就維持原值
+        return vc, snap
+    if not d1.plus_s or d1.plus_s <= 0:
+        return vc, snap
+    base = vc.build_settings.queue_slots
+    eff = min(MAX_QUEUE_SLOTS, base + PLUS_EXTRA_SLOTS)
+    if eff == base:
+        return vc, snap
+    vc2 = dataclasses.replace(vc, build_settings=dataclasses.replace(vc.build_settings, queue_slots=eff))
+    free = 0 if len(d1.queue) < eff else min(q.remaining_s for q in d1.queue)
+    snap2 = dataclasses.replace(snap, queue_free_in_s=free)
+    log_line(rc, "INFO", "queue_slots", vc.did, f"自動：種族基準 {base}＋Plus {PLUS_EXTRA_SLOTS}＝{eff} 條施工佇列")
+    return vc2, snap2
+
+
 def _record_player(rc: RunContext, vc: VillageContext, snap: VillageSnapshot) -> None:
     info = None
     try:
@@ -236,12 +271,18 @@ def run_village_cycle(rc: RunContext, vc: VillageContext, *,
 
     snap = observe.observe_village(rc, vc)
     rc.assert_pages_belong(vc.did, map_half)                           # observe 若重抓 dorf1，確認仍是這一村
+    vc, snap = apply_auto_queue(rc, vc, snap)                          # B3：queue_slots 自動推得的村，Plus 有效就加 1 條
     _record_player(rc, vc, snap)
 
     results: List[StageResult] = []
     broken: Optional[str] = None
     for stage in registry.village_stages():
         mode = stage_mode(stage, vc, rc.dry_flag, rc=rc)
+        if mode is not Mode.OFF:
+            unmet = unmet_requires(stage, rc, vc)                   # B3：requires＝"hero" 的 stage 只在英雄村跑（不送請求、不寫 Actions）
+            if unmet:
+                results.append(_skip_result(unmet))
+                continue
         is_write = stage.mode_key is None or mode is not Mode.OFF   # build（無 mode_key）與 dry／live
         if is_write:
             if broken is not None:

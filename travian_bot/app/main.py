@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/main.py（ap-01）
-版本：v0.3.2（村莊設定合併失敗與啟動檢查 hard 的 hold 改用 village_cycle.report_hold：寫 Actions、同一 did 6 小時一次通知；_build_contexts 多一個選用參數 rc）｜v0.3.1（合併失敗的 hold 訊息附上 Config main_did 與頁面村莊 did，方便對照）｜v0.3（B2：Villages 為空時確保分頁與表頭存在（ensure_villages_tab）、_build_contexts 讀 Villages 含空白欄、偵測新村追加一列（只在多村模式）、village_table_warnings 逐項 WARN）｜v0.2（B1：輪首閘門 run_lock_gate；_build_contexts 回 (vcs, multi)）｜v0.1.1（A6b：merge_settings 例外改為 hold＋通知；hard 啟動檢查 hold 也通知）
+版本：v0.4（B3：_build_contexts 在合併成功後，把「queue_slots 由種族基準推得」的村標到 rc.stage_notes，供 apply_auto_queue 使用）｜v0.3.2（村莊設定合併失敗與啟動檢查 hard 的 hold 改用 village_cycle.report_hold：寫 Actions、同一 did 6 小時一次通知；_build_contexts 多一個選用參數 rc）｜v0.3.1（合併失敗的 hold 訊息附上 Config main_did 與頁面村莊 did，方便對照）｜v0.3（B2：Villages 為空時確保分頁與表頭存在（ensure_villages_tab）、_build_contexts 讀 Villages 含空白欄、偵測新村追加一列（只在多村模式）、village_table_warnings 逐項 WARN）｜v0.2（B1：輪首閘門 run_lock_gate；_build_contexts 回 (vcs, multi)）｜v0.1.1（A6b：merge_settings 例外改為 hold＋通知；hard 啟動檢查 hold 也通知）
 用途：GitHub Actions 入口（`python -m travian_bot.app.main`）。
       讀 Secrets→開 Sheet 讀 Config→建 Session／Gateway／RunContext→確認登入→讀村莊清單→
       啟動檢查（verify_against_page；hard＝本輪 hold）→merge_settings→orchestrator.run→存 session。
@@ -96,7 +96,11 @@ def _build_contexts(cfg: Dict[str, Any], sh: Any, refs: Any, rc: Any = None) -> 
                 notify(msg)
             for w in config_schema.village_table_warnings(cfg, villages, refs):
                 _say("WARN", w)
-        return config_schema.merge_settings(cfg, villages, refs, blanks=blanks), bool(villages)
+        vcs = config_schema.merge_settings(cfg, villages, refs, blanks=blanks)
+        if rc is not None:
+            for did in config_schema.queue_auto_dids(cfg, villages, blanks, vcs):
+                rc.stage_notes[f"{did}:queue_auto"] = True              # B3：queue_slots 自動推得（可再加 Plus）
+        return vcs, bool(villages)
     except (ValidationError, NotImplementedError, village_repo.VillageTableError) as exc:
         page = "、".join(str(r.did) for r in refs) if refs else "（無）"
         msg = (f"村莊設定合併失敗，本輪 hold（{type(exc).__name__}）：{exc}"
