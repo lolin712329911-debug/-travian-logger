@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/common/config_schema.py（cm-08）
-版本：v0.2（B2：merge_settings 多村版——Villages 有列時逐村合併 列→Config→種族基準，逐村 vctx；新增 village_table_warnings）｜v0.1.4（B1：登記 hero_did；lock_incomplete 由 error 放寬為只在「有時間沒有 main_did」時才 error，只填 main_did 改 warn lock_autofill）｜v0.1.3（新增躲兵策略鍵 hide_strategy／hide_reinforce_x／hide_reinforce_y）｜v0.1.2（12.4：hero_focus_min_hours 預設 1.0→0.25；market_mode／troop_mode 說明標「尚未實作」）｜v0.1.1（A6a2：focus_mode 改 mode 鍵）｜v0.1（A1b）
+版本：v0.2.1（B3：新增 queue_auto_dids——找出 queue_slots 是由種族基準自動推得的村，之後可再加 Plus）｜v0.2（B2：merge_settings 多村版——Villages 有列時逐村合併 列→Config→種族基準，逐村 vctx；新增 village_table_warnings）｜v0.1.4（B1：登記 hero_did；lock_incomplete 由 error 放寬為只在「有時間沒有 main_did」時才 error，只填 main_did 改 warn lock_autofill）｜v0.1.3（新增躲兵策略鍵 hide_strategy／hide_reinforce_x／hide_reinforce_y）｜v0.1.2（12.4：hero_focus_min_hours 預設 1.0→0.25；market_mode／troop_mode 說明標「尚未實作」）｜v0.1.1（A6a2：focus_mode 改 mode 鍵）｜v0.1（A1b）
 用途：Config 分頁的鍵登記（型別、預設、允許值、範圍、說明）、讀入時的型別轉換與驗證、
       由 Config 組出 ServerProfile（C11）與單村的 VillageContext（C9）。純函式，不讀環境變數、不開 Sheet。
 依賴：cm-01（models）、cm-04（modes）、cm-06（tribe_data）、cm-10（serialize）、cm-11（schema）、
@@ -51,7 +51,7 @@ from .tribe_data import TRIBES, get_tribe, resolve_tribe
 
 __all__ = ["SCHEMA_VERSION", "DEFAULT_TRIBE", "KeySpec", "CfgProblem", "KEYS", "DEFAULTS", "ORDER",
            "NOTES", "REQUIRED_KEYS", "MODE_KEYS", "MODE_TO_CTX", "LEGACY_KEY_MAP", "normalize_cfg", "validate_cfg",
-           "profile_from_cfg", "merge_settings", "village_table_warnings"]
+           "profile_from_cfg", "merge_settings", "village_table_warnings", "queue_auto_dids"]
 
 SCHEMA_VERSION = 1
 DEFAULT_TRIBE = "gaul"          # C11 預設；非此值啟用時警告「未驗證」
@@ -481,3 +481,16 @@ def village_table_warnings(cfg: Mapping[str, Any], rows: Sequence[VillageSetting
     if cap is not None and main is not None and cap != main:
         out.append(f"Villages 的首都（is_capital＝TRUE）是村 {cap}，與 main_did {main} 不同村")
     return out
+
+
+def queue_auto_dids(cfg: Mapping[str, Any], village_rows: Optional[Sequence[VillageSettingsRow]],
+                    blanks: Optional[Mapping[int, Collection[str]]], vcs: Sequence[VillageContext]) -> List[int]:
+    """queue_slots 是「沒人指定、由種族基準推得」的村的 did（這些村才會在偵測到 Plus 時加 1 條佇列）。
+    Config 的 queue_slots 有填＝使用者明確指定，一律不自動調整（回 []）。
+    單村模式（沒有 Villages 列）：每個村都算。多村模式：該列的 queue_slots 空白才算；有填的列是明確指定。"""
+    c, _ = normalize_cfg(cfg)
+    if c["queue_slots"] is not None:
+        return []
+    rows = {r.did for r in (village_rows or ())}
+    bl = blanks or {}
+    return [vc.did for vc in vcs if vc.did not in rows or "queue_slots" in bl.get(vc.did, ())]
