@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/stage_base.py（ap-03）
-版本：v0.1（A6a1）
+版本：v0.1.1（B3：Stage 加 requires（None 或 "hero"）；新增 hero_village_did、unmet_requires；帳號級 stage 的 did 改取 hero_did，沒有再取 main_did）｜v0.1（A6a1）
 用途：Stage 定義與統一執行入口 run_stage。stage 只回 StageResult；例外一律接住並轉成 failed；
       Actions 由這裡經 rc.io.log_actions 一次寫入（寫入失敗只 rc.warn，不往上丟、不改 status）。
 依賴：ap-02（RunContext）、cm-01（models）、cm-04（modes）、cm-10（serialize.redact／to_utc_str）。
@@ -30,11 +30,13 @@ from ..common.models import ActionRow, StageResult, VillageContext, VillageSnaps
 from ..common.modes import Mode, effective_mode, parse_mode_checked
 from .run_context import RunContext
 
-__all__ = ["SCOPES", "STAGE_MODE_KEYS", "NOTE_MAX", "Stage", "stage_mode", "run_stage"]
+__all__ = ["SCOPES", "STAGE_MODE_KEYS", "REQUIRES", "NOTE_MAX", "Stage", "stage_mode", "run_stage",
+           "hero_village_did", "unmet_requires"]
 
 SCOPES = ("village", "account")
 # C9 `modes` 的 9 個鍵（§6.2）；build 不受 mode 控制（mode_key=None）
 STAGE_MODE_KEYS = ("fill_in", "guard", "item_transfer", "focus", "hide", "oasis", "hero", "market", "troops")
+REQUIRES = (None, "hero")         # v0.1.1：stage 的前提。"hero"＝只在英雄村（hero_did，沒填用 main_did）跑
 NOTE_MAX = 200
 DETAIL_MAX = 300
 
@@ -48,6 +50,7 @@ class Stage:
     precondition: Callable[[RunContext, Optional[VillageContext], Optional[VillageSnapshot]], bool]
     run: Callable[[RunContext, Optional[VillageContext], Optional[VillageSnapshot], Mode], StageResult]
     budget_s: float = 0.0                        # A6a1 只記錄、不中斷（B3 才做時間預算）
+    requires: Optional[str] = None               # v0.1.1：None＝不限；"hero"＝只在英雄村跑（見 unmet_requires）
 
 
 # ---------------------------------------------------------------- mode
@@ -72,11 +75,34 @@ def stage_mode(stage: Stage, vc: Optional[VillageContext], dry_flag: bool, *,
 
 
 # ---------------------------------------------------------------- 失敗列
+def _valid_did(v) -> Optional[int]:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 1 else None
+
+
+def hero_village_did(rc: RunContext) -> Optional[int]:
+    """英雄村的 did：Config hero_did，沒填用 main_did；都沒有回 None。"""
+    cfg = rc.cfg or {}
+    return _valid_did(cfg.get("hero_did")) or _valid_did(cfg.get("main_did"))
+
+
+def unmet_requires(stage: Stage, rc: RunContext, vc: Optional[VillageContext]) -> Optional[str]:
+    """stage 的 requires 不成立時回原因（呼叫端記 skipped、不寫 Actions），成立回 None。
+    "hero"：村級 stage 只在英雄村跑。英雄村未知（hero_did、main_did 都沒有）或 vc 為 None（帳號級）時不擋。
+    單村帳號：hero_did 沒填就是 main_did，也就是唯一的那個村，不擋。"""
+    if stage.requires is None or vc is None:
+        return None
+    if stage.requires == "hero":
+        hv = hero_village_did(rc)
+        if hv is None or hv == vc.did:
+            return None
+        return f"需要英雄村（{hv}），這個村是 {vc.did}，略過"
+    return None
+
+
 def _did_of(rc: RunContext, vc: Optional[VillageContext]) -> Optional[int]:
     if vc is not None:
         return vc.did
-    did = (rc.cfg or {}).get("main_did")
-    return did if isinstance(did, int) and not isinstance(did, bool) and did >= 1 else None
+    return hero_village_did(rc)          # v0.1.1：帳號級 stage（hero 等）的 Actions did＝英雄村；單村時就是 main_did
 
 
 def _failed_row(rc: RunContext, stage: Stage, mode: Mode, did: int, detail: str) -> ActionRow:
@@ -97,6 +123,9 @@ def run_stage(stage: Stage, rc: RunContext, vc: Optional[VillageContext],
     mode = stage_mode(stage, vc, rc.dry_flag, rc=rc)
     if mode is Mode.OFF:
         return StageResult(status="skipped", note="mode=off")
+    unmet = unmet_requires(stage, rc, vc)
+    if unmet:
+        return StageResult(status="skipped", note=unmet)
     did = _did_of(rc, vc)
     gw = rc.gateway
     req0, t0 = gw.request_count(), gw.elapsed()
