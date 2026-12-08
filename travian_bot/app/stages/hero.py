@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/stages/hero.py（ap-17）
-版本：v0.4.2（集結點判斷搬到 _util.has_rally_point，與 hide 共用）｜v0.4.1（集結點要等級 ≥ 1 才算有；施工中的 L0 不算）｜v0.4（沒有集結點時略過並寫 skipped，比照 hide.py v0.2）｜v0.3（click_adventure 傳 allow_hard）｜v0.2（hero_allowed 字串拆分修正）｜v0.1（A6a2）
+版本：v0.5（B3：Actions 的 did 改取英雄村 hero_village_did（hero_did，沒填用 main_did；單村不變），與 prepare_account_stages 切回的村一致）｜v0.4.2（集結點判斷搬到 _util.has_rally_point，與 hide 共用）｜v0.4.1（集結點要等級 ≥ 1 才算有；施工中的 L0 不算）｜v0.4（沒有集結點時略過並寫 skipped，比照 hide.py v0.2）｜v0.3（click_adventure 傳 allow_hard）｜v0.2（hero_allowed 字串拆分修正）｜v0.1（A6a2）
 用途：英雄冒險 stage（帳號級）：讀英雄 → domain.adventure 決策 → actions.hero_exec 點冒險 → 寫 Actions（動作「冒險」）。
 依賴：ap-03、ap-06、dm-06、ac-05、if-07、cm-02。
 部署狀態：未部署（GA 前不 live）。未實測。
@@ -30,7 +30,7 @@ from ...infra.gateway import GatewayError
 from ...parsers.hero import parse_adventures
 from ...parsers.village import parse_dorf1
 from ..run_context import RunContext
-from ..stage_base import Stage
+from ..stage_base import Stage, hero_village_did
 from . import _util as U
 
 __all__ = ["STAGE", "precondition", "run"]
@@ -61,8 +61,8 @@ def _settings(cfg) -> AdventureSettings:
 
 
 def run(rc: RunContext, vc, snap, mode: Mode) -> StageResult:
-    did = (rc.cfg or {}).get("main_did")
-    if not isinstance(did, int) or isinstance(did, bool) or did < 1:
+    did = hero_village_did(rc)                 # v0.5：英雄村（hero_did，沒填用 main_did）
+    if did is None:
         return StageResult(status="skipped", note="main_did 未鎖定，英雄冒險不跑")
     gw, settings = rc.gateway, _settings(rc.cfg)
 
