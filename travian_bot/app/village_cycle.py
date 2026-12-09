@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/village_cycle.py（ap-07）
-版本：v0.4.1（診斷：apply_auto_queue 對自動村每輪印一行診斷（Plus 秒數、plus_active、基準、結果）；Plus 偵測加第二個來源——玩家資訊的 plus_active，兩者任一成立就算有 Plus；快照 queue_free_in_s 改以 snap 重算）｜v0.4（B3：新增 apply_auto_queue——queue_slots 由種族基準推得的村，偵測到 Plus（dorf1 的 Plus 剩餘秒數＞0）就加 1 條（上限 3）；Stage.requires 檢查：requires＝"hero" 的 stage 只在英雄村跑）｜v0.3.1（新增 report_hold、page_hold_did：hold 的共同收尾——log、寫 Actions、6 小時一次通知；輪首閘門改用它，main 的「村莊設定合併失敗」與「啟動檢查 hard」hold 也用它）｜v0.3（B1 收尾：換村改用 switch_active，切村回應已核對所以省掉再 assert 的一次 GET；新增 prepare_account_stages——多村時帳號級 stage 前切回英雄村（hero_did）或主村；通知去重：輪首閘門 hold 同一 did 6 小時只通知一次，通知列 result＝failed、被抑制的重複列 result＝skipped）｜v0.2.1（修正：輪首閘門 hold 在 main_did 未填時也寫 Actions——log_event 加 did 備援參數，閘門傳頁面上目前村）｜v0.2（B1：實際切村；換村清 rc.pages＋頁面屬於該村的不變量；新增 run_lock_gate 帳號級輪首閘門，run_village_cycle 可用 lock_check=False 略過逐村鎖）｜v0.1.2（GA 修正：record_main 要 UTC 字串，改傳 serialize.to_utc_str(rc.io.now())；v0.1.1：動作名稱改用 constants.ACTION_VILLAGE_SKIP）
+版本：v0.5（state 帳號級鍵每輪只寫一次——第一個成功寫入的村帶帳號級鍵，之後的村只寫自己的鍵；多村驗證用的 INFO log：切村、requires 跳過、帳號級 stage 前切回）｜v0.4.1（診斷：apply_auto_queue 對自動村每輪印一行診斷（Plus 秒數、plus_active、基準、結果）；Plus 偵測加第二個來源——玩家資訊的 plus_active，兩者任一成立就算有 Plus；快照 queue_free_in_s 改以 snap 重算）｜v0.4（B3：新增 apply_auto_queue——queue_slots 由種族基準推得的村，偵測到 Plus（dorf1 的 Plus 剩餘秒數＞0）就加 1 條（上限 3）；Stage.requires 檢查：requires＝"hero" 的 stage 只在英雄村跑）｜v0.3.1（新增 report_hold、page_hold_did：hold 的共同收尾——log、寫 Actions、6 小時一次通知；輪首閘門改用它，main 的「村莊設定合併失敗」與「啟動檢查 hard」hold 也用它）｜v0.3（B1 收尾：換村改用 switch_active，切村回應已核對所以省掉再 assert 的一次 GET；新增 prepare_account_stages——多村時帳號級 stage 前切回英雄村（hero_did）或主村；通知去重：輪首閘門 hold 同一 did 6 小時只通知一次，通知列 result＝failed、被抑制的重複列 result＝skipped）｜v0.2.1（修正：輪首閘門 hold 在 main_did 未填時也寫 Actions——log_event 加 did 備援參數，閘門傳頁面上目前村）｜v0.2（B1：實際切村；換村清 rc.pages＋頁面屬於該村的不變量；新增 run_lock_gate 帳號級輪首閘門，run_village_cycle 可用 lock_check=False 略過逐村鎖）｜v0.1.2（GA 修正：record_main 要 UTC 字串，改傳 serialize.to_utc_str(rc.io.now())；v0.1.1：動作名稱改用 constants.ACTION_VILLAGE_SKIP）
 用途：單一村莊一輪的流程：核對目前村莊→village_lock→observe→依 registry 順序跑村級 stage。
       寫入類 stage 執行前再核對一次目前村莊；不符則該村剩餘寫入 stage 全記 skipped、不 disable()。
 依賴：ap-02、ap-03、ap-04、ap-05、dm-09、ac-01、cm-01、cm-03、cm-04、cm-10、if-01、if-05。
@@ -173,13 +173,23 @@ def _read_player(rc: RunContext):
         return None
 
 
+ACCOUNT_STATE_DONE = "state:account"     # rc.stage_notes 的鍵（不含 did）：本輪已寫過帳號級 state 鍵
+
+
 def _record_player(rc: RunContext, vc: VillageContext, snap: VillageSnapshot, info: Any = _UNSET) -> None:
+    """玩家資訊 → state 分頁。帳號級鍵（種族、Plus、文化點、村莊名額）每輪只寫一次：第一個「讀到玩家資訊且寫入成功」的村
+    帶帳號級鍵，之後的村只寫自己的鍵（queue_slots、cap_*）。單村帳號行為與以前相同（只有一個村，一定是第一個）。
+    注意：這只是不再重複送同樣的帳號級列，Sheet 請求數沒有變（每村仍是一次 read＋一次 write）。"""
     if info is _UNSET:
         info = _read_player(rc)
-    line = observe.cp_summary(info)
-    if line:
-        log_line(rc, "INFO", "observe", vc.did, line)
-    observe.write_player_state(rc, vc, info, snap, vc.build_settings.queue_slots)
+    account = not rc.stage_notes.get(ACCOUNT_STATE_DONE)
+    if account:
+        line = observe.cp_summary(info)
+        if line:
+            log_line(rc, "INFO", "observe", vc.did, line)
+    ok = observe.write_player_state(rc, vc, info, snap, vc.build_settings.queue_slots, account=account)
+    if ok and account and info is not None:
+        rc.stage_notes[ACCOUNT_STATE_DONE] = True
 
 
 GATE_NOTIFY_INTERVAL_H = 6.0     # 閘門 hold 的通知間隔（與 4.1「計畫被拒」同為 6 小時）
@@ -265,7 +275,9 @@ def run_village_cycle(rc: RunContext, vc: VillageContext, *,
     map_half = rc.profile.map_half
     if not village_switch.assert_active(gw, vc.did, map_half=map_half):
         # B1：實際切村（newdid）；切村回應的頁面已讀出目前村，不符就跳過（不再多抓一次 dorf1）
-        if village_switch.switch_active(gw, vc.did, map_half=map_half) != vc.did:
+        now = village_switch.switch_active(gw, vc.did, map_half=map_half)
+        log_line(rc, "INFO", "village_switch", vc.did, f"目前村不是 {vc.did}，已送 newdid 切村，回應頁面的目前村＝{now}")
+        if now != vc.did:
             return _skipped(rc, vc, f"目前村莊不是 {vc.did}")
     rc.bind_pages(vc.did, map_half)                                    # 換村清 rc.pages
     rc.assert_pages_belong(vc.did, map_half)                           # 不變量：快取頁面屬於這一村
@@ -294,6 +306,7 @@ def run_village_cycle(rc: RunContext, vc: VillageContext, *,
         if mode is not Mode.OFF:
             unmet = unmet_requires(stage, rc, vc)                   # B3：requires＝"hero" 的 stage 只在英雄村跑（不送請求、不寫 Actions）
             if unmet:
+                log_line(rc, "INFO", stage.name, vc.did, unmet)
                 results.append(_skip_result(unmet))
                 continue
         is_write = stage.mode_key is None or mode is not Mode.OFF   # build（無 mode_key）與 dry／live
@@ -341,7 +354,9 @@ def prepare_account_stages(rc: RunContext, refs: Sequence[VillageRef], ran_dids:
     if ran_dids[-1] == target and getattr(rc, "pages_did", None) == target:
         return None
     map_half = rc.profile.map_half
-    if village_switch.switch_active(rc.gateway, target, map_half=map_half) != target:
+    now = village_switch.switch_active(rc.gateway, target, map_half=map_half)
+    log_line(rc, "INFO", "village_switch", target, f"帳號級 stage 前切回英雄村 {target}，回應頁面的目前村＝{now}")
+    if now != target:
         return f"帳號級 stage 前切回村 {target} 失敗，帳號級 stage 略過"
     rc.bind_pages(target, map_half)
     return None

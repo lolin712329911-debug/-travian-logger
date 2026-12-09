@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/orchestrator.py（ap-08）
-版本：v0.3（B1 收尾：帳號級 stage 前 prepare_account_stages 切回英雄村／主村，失敗則略過帳號級 stage；帳號級 stage 的快照改取與目前頁面同一村的）｜v0.2（B1：run 加 lock_gated；輪首閘門已由 main 呼叫 village_cycle.run_lock_gate 做完時，逐村不再核對鎖）｜v0.1.1（A6b，單村版；B3 擴成多村；log 不重複 did）
+版本：v0.4（每個村結束印一行：stage 統計與累計請求，多村驗證用）｜v0.3（B1 收尾：帳號級 stage 前 prepare_account_stages 切回英雄村／主村，失敗則略過帳號級 stage；帳號級 stage 的快照改取與目前頁面同一村的）｜v0.2（B1：run 加 lock_gated；輪首閘門已由 main 呼叫 village_cycle.run_lock_gate 做完時，逐村不再核對鎖）｜v0.1.1（A6b，單村版；B3 擴成多村；log 不重複 did）
 用途：一輪的總指揮：排村莊順序→逐村 run_village_cycle→帳號級 stage→寫彙總。
       村級例外隔離（只記錄、不關帳號）；SessionLost 往上丟，由 app/main 處理（disable／通知）。
 依賴：ap-02、ap-03、ap-04、ap-07、cm-01、cm-10、if-01。
@@ -74,6 +74,8 @@ def run(rc: RunContext, refs: Sequence[VillageRef], vcs: Sequence[VillageContext
             village_cycle.log_event(rc, vc, "village_cycle", "failed", f"{type(exc).__name__}：{exc}")
             continue
         report.runs.append(run_)
+        village_cycle.log_line(rc, "INFO", "orchestrator", vc.did,
+                               f"村 {vc.did} 完成：stage {_counts(run_.results)}／累計請求 {rc.gateway.request_count()}")
 
     # 帳號級 stage：單村期間 snapshot 給第一個有快照的村 ✗（帳號級 stage 是否要快照，A6a2 的 stage 實作確認）
     skip_account: Optional[str] = None

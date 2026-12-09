@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/app/observe.py（ap-05）
-版本：v0.1.5（B1 收尾：多村帳號的 main_did 那村 dorf2 沒有皇宮時 rc.warn；用已解析的 dorf2，不多送請求；單村帳號不檢查）｜v0.1.4（GA-fix2：移除 [診斷 dorf1] 暫時診斷）｜v0.1.3（GA-fix1：快取的 dorf1 缺成本就純 HTTP 重抓；不論誰先抓）｜v0.1.2（GA-fix1 診斷：每輪印一行 [診斷 dorf1]，查出成本備援有沒有生效；查清後移除）｜v0.1.1（GA-fix1：dorf1 抓取改用 rc.dorf1_raw_if，成本被渲染清空時改抓原始 HTML）｜v0.1（A6a1）
+版本：v0.1.6（write_player_state 加 account 參數：False＝不寫帳號級鍵，只寫這個村的鍵；多村時每輪只寫一次帳號級鍵）｜v0.1.5（B1 收尾：多村帳號的 main_did 那村 dorf2 沒有皇宮時 rc.warn；用已解析的 dorf2，不多送請求；單村帳號不檢查）｜v0.1.4（GA-fix2：移除 [診斷 dorf1] 暫時診斷）｜v0.1.3（GA-fix1：快取的 dorf1 缺成本就純 HTTP 重抓；不論誰先抓）｜v0.1.2（GA-fix1 診斷：每輪印一行 [診斷 dorf1]，查出成本備援有沒有生效；查清後移除）｜v0.1.1（GA-fix1：dorf1 抓取改用 rc.dorf1_raw_if，成本被渲染清空時改抓原始 HTML）｜v0.1（A6a1）
 用途：每村每輪的唯讀觀察：抓 dorf1／dorf2 → parsers → 組 C2 VillageSnapshot，並把資料記到 Sheet
       （Sheet1／Fields／Buildings／Buildable／Changes／state）。
 依賴：ap-02、if-01（SessionLost）、if-02（GatewayError）、ps-01、ps-03、ps-04、ps-05（HeroState、parse_hero_status）、
@@ -36,6 +36,7 @@ from ..common.schema import ParseError
 from ..common.tribe_data import tribe_display_name
 from ..infra.session import SessionLost
 from ..infra.store.snapshot_repo import SnapshotLogRow
+from ..infra.store.state_repo import ACCOUNT_KEYS
 from ..parsers.buildings import parse_build_options
 from ..parsers.hero import parse_hero_status
 from ..parsers.player import parse_player_info
@@ -299,10 +300,14 @@ def observe_player(rc: RunContext) -> PlayerInfo:
 
 
 def write_player_state(rc: RunContext, vc: VillageContext, info: Optional[PlayerInfo],
-                       snap: Optional[VillageSnapshot], queue_slots: int) -> bool:
-    """state 分頁（best-effort）。成功 True；失敗只 rc.warn 並回 False。"""
+                       snap: Optional[VillageSnapshot], queue_slots: int, *, account: bool = True) -> bool:
+    """state 分頁（best-effort）。成功 True；失敗只 rc.warn 並回 False。
+    account＝False：不寫帳號級鍵（ACCOUNT_KEYS；種族、Plus、文化點、村莊名額），只寫這個村的鍵。state_repo 對帳號級鍵是
+    「這次有給才取代」，所以沒給的帳號級列會保留；多村時由呼叫端讓每輪只有第一個村帶帳號級鍵。"""
     try:
         rows = build_state_rows(info, snap, queue_slots)
+        if not account:
+            rows = [r for r in rows if r[0] not in ACCOUNT_KEYS]
         rc.io.write_state(rc.sh, vc.did, rows, serialize.to_utc_str(rc.io.now()))
         return True
     except Exception as exc:  # noqa: BLE001
