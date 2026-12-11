@@ -1,0 +1,40 @@
+name: Travian CDN diag
+
+# 一次性診斷：只能手動觸發，不影響 auto_build.yml 與 Apps Script 的排程。
+on:
+  workflow_dispatch: {}
+
+concurrency:
+  group: travian-run          # 與正式 run 排隊，避免同時動同一份 session 快取
+  cancel-in-progress: false
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: 安裝套件
+        run: |
+          python -m pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: 還原 session 快取
+        uses: actions/cache/restore@v4
+        with:
+          path: travian_session.json
+          key: travian-session-${{ github.run_id }}
+          restore-keys: travian-session-
+
+      - name: 跑 CDN 診斷
+        env:
+          TRAVIAN_SEED_COOKIE_S2: ${{ secrets.TRAVIAN_SEED_COOKIE_S2 }}
+          GOOGLE_SHEET_ID_S2: ${{ secrets.GOOGLE_SHEET_ID_S2 }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: python -m tools.run_diag_cdn
+      # 沒有「存 session 快取」步驟：診斷不更新登入狀態。
