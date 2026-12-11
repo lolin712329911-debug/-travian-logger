@@ -177,12 +177,21 @@ def check_routes(session):
 
 
 # ---------------------------------------------------------------- 入口
+def _safe(name, fn, *args):
+    """單一檢查出錯不影響其他檢查。"""
+    try:
+        return fn(*args)
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [{name}] 執行失敗：{type(exc).__name__}：{_clip(exc, 160)}")
+        return None
+
+
 def run(session, gateway):
     base = gateway.base_url
-    check_env()
-    urls = find_scripts(session, base)
-    check_server_side(session, base, urls)
-    check_browser_side(session, base)
-    check_script_tag(session, urls)
-    check_routes(session)
+    _safe("env", check_env)
+    urls = _safe("scripts", find_scripts, session, base) or [FALLBACK_VENDOR]
+    _safe("server_side", check_server_side, session, base, urls)
+    _safe("browser_side", check_browser_side, session, base)
+    _safe("script_tag", check_script_tag, session, urls)
+    _safe("routes", check_routes, session)
     print("\n完成。請把以上輸出整段貼回來（內容已遮掉長 token，不含 cookie）。")
