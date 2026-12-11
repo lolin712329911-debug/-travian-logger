@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/infra/gateway.py（if-02）
-版本：v0.4（診斷：click 加 watch，回報點擊後送出的請求、回應與 JS 錯誤）｜v0.3（B1：get 的 did 改為實際切村，網址加 newdid；did＝None 時行為不變）｜v0.2（A5a 追加 Response.headers、base_url、click；既有行為不變）｜v0.1（A4a；B1 才加 did／newdid）
+版本：v0.5（診斷：記錄頁面載入時失敗的腳本、JS 錯誤與 Travian.Promises 是否存在）｜v0.4（診斷：click 加 watch，回報點擊後送出的請求、回應與 JS 錯誤）｜v0.3（B1：get 的 did 改為實際切村，網址加 newdid；did＝None 時行為不變）｜v0.2（A5a 追加 Response.headers、base_url、click；既有行為不變）｜v0.1（A4a；B1 才加 did／newdid）
 用途：對遊戲伺服器的唯一出口：抓頁（瀏覽器渲染或純 HTTP）、送出網址、API 呼叫、URL 白名單、
       請求計數與耗時。網址一律由 ServerProfile.base_url 組出。**不驗證頁面內容**（§6.6）。
 依賴：cm-01（ServerProfile，只用 base_url）、cm-03（A4a 沒有實際 import）。
@@ -130,6 +130,7 @@ class Gateway:
         self._clock = clock
         self._t0 = clock()
         self._count = 0
+        self._load_errors: list = []      # v0.5：最近一次渲染的載入問題
 
     # ------------------------------------------------------------ 計數
     def request_count(self) -> int:
@@ -207,7 +208,17 @@ class Gateway:
             page.locator(selector).nth(index).click()
             if settle_ms > 0:
                 page.wait_for_timeout(settle_ms)
-            return "" if watch is None else self._report(watch, sent, replies, errors)
+            if watch is None:
+                return ""
+            report = self._report(watch, sent, replies, errors)
+            try:
+                kind = page.evaluate("typeof (window.Travian && window.Travian.Promises)")
+            except Exception:  # noqa: BLE001
+                kind = "讀不到"
+            # 腳本相關（含主程式 main.js）排前面，免得被廣告類錯誤擠掉
+            load = sorted(self._load_errors, key=lambda s: "travian" not in s.lower())[:5]
+            return "；".join([report, f"Promises={kind}",
+                             "載入：" + (" / ".join(_scrub(e) for e in load) or "沒有記到錯誤")])
         except Exception as exc:  # noqa: BLE001
             raise GatewayError(f"點擊失敗：{type(exc).__name__}") from exc
         finally:
@@ -270,8 +281,26 @@ class Gateway:
 
     def _render(self, url: str) -> str:
         page = self._session.page
-        page.goto(url, wait_until="networkidle")
-        return page.content()
+        errors = self._load_errors = []
+
+        def note(kind: str, req: Any, why: Any) -> None:
+            if req.resource_type == "script":
+                u = urlsplit(req.url)
+                errors.append(f"{kind} {u.netloc}{u.path} {why}")
+
+        hooks = (
+            ("requestfailed", lambda r: note("腳本失敗", r, r.failure)),
+            ("response", lambda r: note("腳本", r.request, r.status) if r.status >= 400 else None),
+            ("pageerror", lambda e: errors.append(f"JS 錯誤 {e}")),
+        ) if hasattr(page, "on") else ()
+        for event, fn in hooks:
+            page.on(event, fn)
+        try:
+            page.goto(url, wait_until="networkidle")
+            return page.content()
+        finally:
+            for event, fn in hooks:
+                page.remove_listener(event, fn)
 
     @staticmethod
     def _with_newdid(path: str, did: Any) -> str:
