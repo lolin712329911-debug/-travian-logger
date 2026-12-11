@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 travian_bot/infra/gateway.py（if-02）
-版本：v0.5（診斷：記錄頁面載入時失敗的腳本、JS 錯誤與 Travian.Promises 是否存在）｜v0.4（診斷：click 加 watch，回報點擊後送出的請求、回應與 JS 錯誤）｜v0.3（B1：get 的 did 改為實際切村，網址加 newdid；did＝None 時行為不變）｜v0.2（A5a 追加 Response.headers、base_url、click；既有行為不變）｜v0.1（A4a；B1 才加 did／newdid）
+版本：v0.6（診斷：_render 另記「狀態 200 但不是 JavaScript」的腳本，附 content-type；ERR_BLOCKED_BY_ORB 的成因通常是這種）｜v0.5（診斷：記錄頁面載入時失敗的腳本、JS 錯誤與 Travian.Promises 是否存在）｜v0.4（診斷：click 加 watch，回報點擊後送出的請求、回應與 JS 錯誤）｜v0.3（B1：get 的 did 改為實際切村，網址加 newdid；did＝None 時行為不變）｜v0.2（A5a 追加 Response.headers、base_url、click；既有行為不變）｜v0.1（A4a；B1 才加 did／newdid）
 用途：對遊戲伺服器的唯一出口：抓頁（瀏覽器渲染或純 HTTP）、送出網址、API 呼叫、URL 白名單、
       請求計數與耗時。網址一律由 ServerProfile.base_url 組出。**不驗證頁面內容**（§6.6）。
 依賴：cm-01（ServerProfile，只用 base_url）、cm-03（A4a 沒有實際 import）。
@@ -290,7 +290,7 @@ class Gateway:
 
         hooks = (
             ("requestfailed", lambda r: note("腳本失敗", r, r.failure)),
-            ("response", lambda r: note("腳本", r.request, r.status) if r.status >= 400 else None),
+            ("response", lambda r: note("腳本", r.request, self._why_bad_script(r)) if self._why_bad_script(r) else None),
             ("pageerror", lambda e: errors.append(f"JS 錯誤 {e}")),
         ) if hasattr(page, "on") else ()
         for event, fn in hooks:
@@ -301,6 +301,21 @@ class Gateway:
         finally:
             for event, fn in hooks:
                 page.remove_listener(event, fn)
+
+    @staticmethod
+    def _why_bad_script(resp: Any) -> str:
+        """v0.6：腳本回應有問題就回說明，否則回空字串。
+        狀態 ≥ 400，或狀態正常但 content-type 不是 JavaScript（例如 CDN 回了 HTML 擋頁）都算。"""
+        try:
+            status = int(resp.status)
+            ctype = str((resp.headers or {}).get("content-type", "")).lower()
+        except Exception:  # noqa: BLE001
+            return ""
+        if status >= 400:
+            return f"{status} {ctype[:40]}".strip()
+        if ctype and "javascript" not in ctype and "ecmascript" not in ctype:
+            return f"{status} 內容類型 {ctype[:40]}（不是 JS）"
+        return ""
 
     @staticmethod
     def _with_newdid(path: str, did: Any) -> str:
